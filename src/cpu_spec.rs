@@ -51,6 +51,7 @@ impl ModelRange {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CpuProfile {
     pub name: String,
+    pub vendor: String,
     pub family: u16,
     pub models: Vec<ModelRange>,
     pub l1d_kib: usize,
@@ -64,11 +65,22 @@ pub struct CpuProfile {
     pub vec_regs: usize,
     pub vec_bits: usize,
     pub native_pipe_bits: usize,
+    pub pause_cycles: usize,
 }
 
 impl CpuProfile {
     pub fn matches_cpuid(&self, family: u16, model: u16) -> bool {
         self.family == family && self.models.iter().any(|r| r.contains(model))
+    }
+
+    pub fn matches_vendor_cpuid(&self, vendor: &str, family: u16, model: u16) -> bool {
+        self.vendor == vendor && self.matches_cpuid(family, model)
+    }
+
+    pub const fn spin_iters(&self) -> usize {
+        let pc = if self.pause_cycles == 0 { 64 } else { self.pause_cycles };
+        let iters = 4096 / pc;
+        if iters == 0 { 1 } else { iters }
     }
 
     pub const fn reg_budget(&self) -> RegBudget {
@@ -145,6 +157,7 @@ fn req_usize(map: &BTreeMap<String, String>, sec: &str, key: &str) -> Result<usi
 }
 
 fn finish_section(name: String, kv: &BTreeMap<String, String>) -> Result<CpuProfile, CompileError> {
+    let vendor = kv.get("vendor").map(String::as_str).unwrap_or("AuthenticAMD").to_string();
     let fam_u = req_usize(kv, &name, "family")?;
     let family = u16::try_from(fam_u).map_err(|_| perr(format!("section [{name}] family overflow")))?;
     let models = parse_models(req_str(kv, &name, "models")?)?;
@@ -159,11 +172,18 @@ fn finish_section(name: String, kv: &BTreeMap<String, String>) -> Result<CpuProf
     let vec_regs = req_usize(kv, &name, "vec_regs")?;
     let vec_bits = req_usize(kv, &name, "vec_bits")?;
     let native_pipe_bits = req_usize(kv, &name, "native_pipe_bits")?;
-    if l1d_kib == 0 || line_bytes == 0 || vec_regs == 0 || vec_bits == 0 {
+    let pause_cycles = match kv.get("pause_cycles") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| perr(format!("section [{name}] invalid integer for 'pause_cycles': '{raw}'")))?,
+        None => 64,
+    };
+    if l1d_kib == 0 || line_bytes == 0 || vec_regs == 0 || vec_bits == 0 || pause_cycles == 0 {
         return Err(perr(format!("section [{name}] has zero architectural dimension")));
     }
     Ok(CpuProfile {
         name,
+        vendor,
         family,
         models,
         l1d_kib,
@@ -177,6 +197,7 @@ fn finish_section(name: String, kv: &BTreeMap<String, String>) -> Result<CpuProf
         vec_regs,
         vec_bits,
         native_pipe_bits,
+        pause_cycles,
     })
 }
 
@@ -336,6 +357,7 @@ fn generic_fallback_profile(has_avx512f: bool) -> CpuProfile {
     if has_avx512f {
         CpuProfile {
             name: "generic_avx512".into(),
+            vendor: "Generic".into(),
             family: 0,
             models: Vec::new(),
             l1d_kib: 32,
@@ -349,10 +371,12 @@ fn generic_fallback_profile(has_avx512f: bool) -> CpuProfile {
             vec_regs: 32,
             vec_bits: 512,
             native_pipe_bits: 256,
+            pause_cycles: 64,
         }
     } else {
         CpuProfile {
             name: "generic_avx2".into(),
+            vendor: "Generic".into(),
             family: 0,
             models: Vec::new(),
             l1d_kib: 32,
@@ -366,27 +390,31 @@ fn generic_fallback_profile(has_avx512f: bool) -> CpuProfile {
             vec_regs: 16,
             vec_bits: 256,
             native_pipe_bits: 256,
+            pause_cycles: 64,
         }
     }
 }
 
 pub fn select_profile_for_host(specs: &[CpuProfile], info: &HostCpuInfo) -> CpuProfile {
-    if info.vendor == "AuthenticAMD" {
-        if let Some(p) = specs.iter().find(|p| p.matches_cpuid(info.family, info.model)) {
-            return p.clone();
-        }
-        if let Some(p) = specs
-            .iter()
-            .find(|p| p.family == info.family && p.supports_avx512() == info.has_avx512f)
-        {
-            return p.clone();
-        }
-        if let Some(p) = specs.iter().find(|p| p.family == info.family) {
-            return p.clone();
-        }
-        if let Some(p) = specs.iter().find(|p| p.supports_avx512() == info.has_avx512f) {
-            return p.clone();
-        }
+    if let Some(p) = specs
+        .iter()
+        .find(|p| p.matches_vendor_cpuid(&info.vendor, info.family, info.model))
+    {
+        return p.clone();
+    }
+    if let Some(p) = specs.iter().find(|p| {
+        p.vendor == info.vendor && p.family == info.family && p.supports_avx512() == info.has_avx512f
+    }) {
+        return p.clone();
+    }
+    if let Some(p) = specs.iter().find(|p| p.vendor == info.vendor && p.family == info.family) {
+        return p.clone();
+    }
+    if let Some(p) = specs
+        .iter()
+        .find(|p| p.vendor == info.vendor && p.supports_avx512() == info.has_avx512f)
+    {
+        return p.clone();
     }
     generic_fallback_profile(info.has_avx512f)
 }

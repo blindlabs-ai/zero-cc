@@ -142,23 +142,28 @@ fn run_bench_bytes(tag: &str, elf_bytes: &[u8]) -> Vec<u8> {
 #[test]
 fn amd_zen_epyc_spec_all_six_profiles_and_host_detection() {
     let specs = default_cpu_specs().expect("parse embedded amd_zen_epyc.spec");
-    assert_eq!(specs.len(), 6, "expected 6 Zen/EPYC profiles");
+    assert_eq!(specs.len(), 10, "expected 6 AMD Zen/EPYC + 4 Intel Xeon profiles");
     let file_specs = load_cpu_specs_from_path(Path::new("specs/amd_zen_epyc.spec"))
         .expect("load specs/amd_zen_epyc.spec from disk");
     assert_eq!(specs, file_specs);
     assert!(DEFAULT_AMD_ZEN_EPYC_SPEC.is_ascii());
 
     let expected = [
-        ("zen1_naples", 23u16, 32usize, 8usize, 512usize, 8usize, 0usize, 4usize, 64usize, SimdTier::Avx2Split128, 16usize, 256usize, 128usize, 16_384usize),
-        ("zen2_rome", 23, 32, 8, 512, 16, 0, 4, 64, SimdTier::Avx2, 16, 256, 256, 16_384),
-        ("zen3_milan", 25, 32, 8, 512, 32, 96, 8, 64, SimdTier::Avx2, 16, 256, 256, 16_384),
-        ("zen4_genoa", 25, 32, 8, 1024, 32, 96, 8, 64, SimdTier::Avx512Split256, 32, 512, 256, 16_384),
-        ("zen4c_bergamo", 25, 32, 8, 1024, 16, 0, 8, 64, SimdTier::Avx512Split256, 32, 512, 256, 16_384),
-        ("zen5_turin", 26, 48, 12, 1024, 32, 96, 8, 64, SimdTier::Avx512Native512, 32, 512, 512, 24_576),
+        ("zen1_naples", "AuthenticAMD", 23u16, 32usize, 8usize, 512usize, 8usize, 0usize, 4usize, 64usize, SimdTier::Avx2Split128, 16usize, 256usize, 128usize, 16_384usize, 64usize),
+        ("zen2_rome", "AuthenticAMD", 23, 32, 8, 512, 16, 0, 4, 64, SimdTier::Avx2, 16, 256, 256, 16_384, 64),
+        ("zen3_milan", "AuthenticAMD", 25, 32, 8, 512, 32, 96, 8, 64, SimdTier::Avx2, 16, 256, 256, 16_384, 64),
+        ("zen4_genoa", "AuthenticAMD", 25, 32, 8, 1024, 32, 96, 8, 64, SimdTier::Avx512Split256, 32, 512, 256, 16_384, 64),
+        ("zen4c_bergamo", "AuthenticAMD", 25, 32, 8, 1024, 16, 0, 8, 64, SimdTier::Avx512Split256, 32, 512, 256, 16_384, 64),
+        ("zen5_turin", "AuthenticAMD", 26, 48, 12, 1024, 32, 96, 8, 64, SimdTier::Avx512Native512, 32, 512, 512, 24_576, 64),
+        ("intel_skylake_sp", "GenuineIntel", 6, 32, 8, 1024, 32, 0, 8, 64, SimdTier::Avx2, 16, 256, 256, 16_384, 140),
+        ("intel_icelake_sp", "GenuineIntel", 6, 48, 12, 1280, 48, 0, 8, 64, SimdTier::Avx512Native512, 32, 512, 512, 24_576, 140),
+        ("intel_sapphire_rapids", "GenuineIntel", 6, 48, 12, 2048, 60, 0, 8, 64, SimdTier::Avx512Native512, 32, 512, 512, 24_576, 140),
+        ("intel_granite_rapids", "GenuineIntel", 6, 48, 12, 2048, 64, 0, 8, 64, SimdTier::Avx512Native512, 32, 512, 512, 24_576, 140),
     ];
 
-    for (name, fam, l1d, ways, l2, l3, l3v, ccx, line, simd, vregs, vbits, pipe, tile) in expected {
+    for (name, vendor, fam, l1d, ways, l2, l3, l3v, ccx, line, simd, vregs, vbits, pipe, tile, pause) in expected {
         let p = find_cpu_profile(&specs, name).expect("profile exists");
+        assert_eq!(p.vendor, vendor);
         assert_eq!(p.family, fam);
         assert_eq!(p.l1d_kib, l1d);
         assert_eq!(p.l1d_ways, ways);
@@ -171,6 +176,8 @@ fn amd_zen_epyc_spec_all_six_profiles_and_host_detection() {
         assert_eq!(p.vec_regs, vregs);
         assert_eq!(p.vec_bits, vbits);
         assert_eq!(p.native_pipe_bits, pipe);
+        assert_eq!(p.pause_cycles, pause);
+        assert!(p.spin_iters() > 0);
         assert_eq!(p.l1_bench_tile_bytes(), tile);
         assert_eq!(p.reg_budget(), RegBudget { max_gprs: 14, max_vecs: vregs });
         let plan = plan_gemm_tiles_for_profile(p).expect("plan_gemm_tiles_for_profile");
@@ -181,8 +188,10 @@ fn amd_zen_epyc_spec_all_six_profiles_and_host_detection() {
     let zen2 = find_cpu_profile(&specs, "zen2_rome").expect("zen2_rome");
     let zen4 = find_cpu_profile(&specs, "zen4_genoa").expect("zen4_genoa");
     let zen5 = find_cpu_profile(&specs, "zen5_turin").expect("zen5_turin");
+    let spr = find_cpu_profile(&specs, "intel_sapphire_rapids").expect("intel_sapphire_rapids");
     assert_ne!(zen5.l1_bench_tile_bytes(), zen2.l1_bench_tile_bytes());
     assert_ne!(zen4.reg_budget().max_vecs, zen2.reg_budget().max_vecs);
+    assert_ne!(zen5.spin_iters(), spr.spin_iters());
     assert_ne!(
         plan_gemm_tiles_for_profile(zen5).expect("zen5 plan").kc,
         plan_gemm_tiles_for_profile(zen4).expect("zen4 plan").kc
@@ -197,18 +206,23 @@ fn amd_zen_epyc_spec_all_six_profiles_and_host_detection() {
         ("AuthenticAMD", 25, 17, "avx2 avx512f", "zen4_genoa"),
         ("AuthenticAMD", 25, 24, "avx2 avx512f", "zen4c_bergamo"),
         ("AuthenticAMD", 26, 2, "avx2 avx512f", "zen5_turin"),
-        ("GenuineIntel", 6, 143, "avx2 avx512f", "generic_avx512"),
+        ("GenuineIntel", 6, 85, "avx2", "intel_skylake_sp"),
+        ("GenuineIntel", 6, 106, "avx2 avx512f", "intel_icelake_sp"),
+        ("GenuineIntel", 6, 143, "avx2 avx512f", "intel_sapphire_rapids"),
+        ("GenuineIntel", 6, 173, "avx2 avx512f", "intel_granite_rapids"),
+        ("UnknownVendor", 6, 143, "avx2 avx512f", "generic_avx512"),
     ];
     for (vendor, fam, model, flags, want) in synth_cases {
         let txt = format!("vendor_id\t: {vendor}\ncpu family\t: {fam}\nmodel\t\t: {model}\nflags\t\t: {flags}\n");
         let info = parse_proc_cpuinfo(&txt).expect("parse cpuinfo");
         let sel = select_profile_for_host(&specs, &info);
-        assert_eq!(sel.name, want, "family={fam} model={model}");
+        assert_eq!(sel.name, want, "vendor={vendor} family={fam} model={model}");
     }
 
     let host = detect_host_profile(&specs);
     assert!(host.l1d_kib >= 16 && host.vec_regs >= 16);
     assert_eq!(resolve_cpu_profile(Some("zen5_turin"), None).expect("resolve").name, "zen5_turin");
+    assert_eq!(resolve_cpu_profile(Some("intel_sapphire_rapids"), None).expect("resolve").name, "intel_sapphire_rapids");
     assert!(resolve_cpu_profile(Some("nonexistent_cpu"), None).is_err());
     assert!(parse_cpu_specs("not_valid_section").is_err());
 }
