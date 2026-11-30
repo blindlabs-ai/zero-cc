@@ -1,29 +1,15 @@
 use crate::codegen::{RegBudget, ScheduleReport};
 use crate::elf64::{emit_elf64_object, verify_elf64_object, ElfReloc, ElfSymbol, TargetIsa};
-use crate::ir::{BufAccess, CmpKind, CompileError, ElemTy, Kernel, NodeId, Op};
-use crate::isa::{x86_modrm, x86_rex_byte, x86_rex_w, x86_sib, RegAlloc};
+use crate::ir::{BufAccess, CmpKind, CompileError, Domain, ElemTy, Kernel, NodeId, Op};
+use crate::isa::RegAlloc;
 use crate::tensor::{TensorKernel, TilePlan};
+use crate::x86_common::{
+    x86_finalize_rip_pool, x86_modrm, x86_patch_rel32, x86_rel32_disp, x86_rex_byte, x86_rex_w, x86_sib, R10, R11,
+    R12, R13, R14, R15, R8, R9, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, SENT32, X86_ARGS, XOR32_SENT,
+};
 
 type Res<T> = Result<T, CompileError>;
 type ModuleCode = (Vec<u8>, Vec<ElfSymbol>, Vec<ElfReloc>, usize);
-
-const X86_ARGS: [u8; 6] = [7, 6, 2, 1, 8, 9];
-const RAX: u8 = 0;
-const RCX: u8 = 1;
-const RDX: u8 = 2;
-const RBX: u8 = 3;
-const RSP: u8 = 4;
-const RBP: u8 = 5;
-const RSI: u8 = 6;
-const RDI: u8 = 7;
-const R8: u8 = 8;
-const R9: u8 = 9;
-const R10: u8 = 10;
-const R11: u8 = 11;
-const R12: u8 = 12;
-const R13: u8 = 13;
-const R14: u8 = 14;
-const R15: u8 = 15;
 
 #[derive(Clone, Debug)]
 pub struct CompiledTensorObject {
@@ -83,7 +69,14 @@ impl Avx512Emit {
         self.raw(b)
     }
     fn align(&mut self, a: usize) {
-        while self.code.len() % a != 0 { self.code.push(0x90); }
+        let step = a.max(1);
+        let rem = self.code.len() % step;
+        if rem != 0 {
+            let pad = (step - rem).min(64);
+            if let Some(s) = (&[0x90u8; 64]).get(..pad) {
+                for &b in s { self.code.push(b); }
+            }
+        }
     }
     fn push_r(&mut self, r: u8) -> &mut Self {
         if r >= 8 { self.code.push(0x41); }
@@ -134,12 +127,13 @@ impl Avx512Emit {
     }
     fn gpr_mem(&mut self, w: bool, op: u8, r: u8, m: MemOp) -> &mut Self {
         let idx = m.idx.map_or(0, |(i, _)| i);
-        self.code.push(x86_rex_byte(w, r, idx, m.base));
+        if w || r >= 8 || idx >= 8 || m.base >= 8 { self.code.push(x86_rex_byte(w, r, idx, m.base)); }
         self.code.push(op);
         self.emit_modrm_mem(r, m, 1)
     }
     fn mov_rm64(&mut self, d: u8, m: MemOp) -> &mut Self { self.gpr_mem(true, 0x8B, d, m) }
     fn mov_mr64(&mut self, m: MemOp, s: u8) -> &mut Self { self.gpr_mem(true, 0x89, s, m) }
+    fn mov_mr32(&mut self, m: MemOp, s: u8) -> &mut Self { self.gpr_mem(false, 0x89, s, m) }
     fn movsxd_rm(&mut self, d: u8, m: MemOp) -> &mut Self { self.gpr_mem(true, 0x63, d, m) }
     fn lea(&mut self, d: u8, m: MemOp) -> &mut Self { self.gpr_mem(true, 0x8D, d, m) }
     fn prefetcht0(&mut self, m: MemOp) -> &mut Self {
@@ -178,19 +172,24 @@ impl Avx512Emit {
         p
     }
     fn rel32_to(&mut self, pfx: &[u8], target: usize) -> &mut Self {
-        let rel = (target as isize) - ((self.code.len() + pfx.len() + 4) as isize);
-        self.raw(pfx).emit(&(rel as i32).to_le_bytes())
+        let rel = x86_rel32_disp(self.code.len() + pfx.len() + 4, target);
+        self.raw(pfx).emit(&rel.to_le_bytes())
     }
     fn call_rel(&mut self, target: usize) -> &mut Self { self.rel32_to(&[0xE8], target) }
     fn jcc_to(&mut self, cc: u8, target: usize) -> &mut Self { self.rel32_to(&[0x0F, cc], target) }
     fn jmp_to(&mut self, target: usize) -> &mut Self { self.rel32_to(&[0xE9], target) }
-    fn patch_rel(&mut self, ph: usize, op_len: usize) {
-        let rel = ((self.code.len() as isize) - ((ph + op_len + 4) as isize)) as i32;
-        if let Some(s) = self.code.get_mut(ph + op_len..ph + op_len + 4) { s.copy_from_slice(&rel.to_le_bytes()); }
-    }
+    fn patch_rel(&mut self, ph: usize, op_len: usize) { x86_patch_rel32(&mut self.code, ph, op_len); }
     fn patch_jcc(&mut self, ph: usize) { self.patch_rel(ph, 2); }
     fn patch_jmp(&mut self, ph: usize) { self.patch_rel(ph, 1); }
     fn kmovw_k1_eax(&mut self) -> &mut Self { self.emit(&[0xC5, 0xF8, 0x92, 0xC8]) }
+    fn kmovw_eax_k1(&mut self) -> &mut Self { self.emit(&[0xC5, 0xF8, 0x93, 0xC1]) }
+    fn kmovd_eax_k1(&mut self) -> &mut Self { self.emit(&[0xC5, 0xFB, 0x93, 0xC1]) }
+    fn kmovq_rax_k1(&mut self) -> &mut Self { self.emit(&[0xC4, 0xE1, 0xFB, 0x93, 0xC1]) }
+    fn and_eax_imm32(&mut self, imm: u32) -> &mut Self { self.raw(&[0x25]).emit(&imm.to_le_bytes()) }
+    fn not_eax(&mut self) -> &mut Self { self.emit(&[0xF7, 0xD0]) }
+    fn not_rax(&mut self) -> &mut Self { self.emit(&[0x48, 0xF7, 0xD0]) }
+    fn tzcnt_eax(&mut self) -> &mut Self { self.emit(&[0xF3, 0x0F, 0xBC, 0xC0]) }
+    fn tzcnt_rax(&mut self) -> &mut Self { self.emit(&[0xF3, 0x48, 0x0F, 0xBC, 0xC0]) }
     fn ev_rr(&mut self, sp: EvSpec, rvr: [u8; 3], za: [u8; 2], imm: Option<u8>) -> &mut Self {
         let pfx = x86_evex4([rvr[0], 0, rvr[2], rvr[1]], true, [sp.map, sp.w, sp.pp, sp.ll], [za[0], 0, za[1]]);
         self.raw(&pfx).raw(&[sp.op]);
@@ -250,17 +249,19 @@ impl Avx512Emit {
     fn vmovups256_st(&mut self, m: MemOp, s: u8) -> &mut Self { self.vmem_plain([1, 0, 1, 0x11], [s, 0], m, 0, 32) }
     fn vbroadcastss_mem(&mut self, d: u8, m: MemOp) -> &mut Self { self.vmem_plain([2, 1, 2, 0x18], [d, 0], m, 0, 4) }
     fn vbroadcastss_xmm(&mut self, d: u8, s: u8) -> &mut Self { self.r512(2, 1, 0x18, [d, 0, s]) }
-    fn vbroadcastss_rip(&mut self, d: u8, bits: u32) -> &mut Self {
-        if bits == 0 { return self.vxorps(d, d, d); }
+    fn emit_rip_bcast32(&mut self, op: u8, ll: u8, d: u8, bits: u32) -> &mut Self {
         let idx = self.f32_pool.iter().position(|&c| c == bits).unwrap_or_else(|| {
             self.f32_pool.push(bits);
             self.f32_pool.len() - 1
         });
-        let pfx = x86_evex4([d, 0, 0, 0], false, [2, 0, 1, 2], [0, 0, 0]);
-        self.raw(&pfx).raw(&[0x18, x86_modrm(0, d, 5)]);
+        let pfx = x86_evex4([d, 0, 0, 0], false, [2, 0, 1, ll], [0, 0, 0]);
+        self.raw(&pfx).raw(&[op, x86_modrm(0, d, 5)]);
         let off = self.code.len();
         self.f32_patches.push((off, idx));
         self.emit(&[0, 0, 0, 0])
+    }
+    fn vbroadcastss_rip(&mut self, d: u8, bits: u32) -> &mut Self {
+        if bits == 0 { self.vxorps(d, d, d) } else { self.emit_rip_bcast32(0x18, 2, d, bits) }
     }
     fn vfmadd231ps_rr(&mut self, c: u8, b: u8, a: u8) -> &mut Self { self.r512(2, 1, 0xB8, [c, b, a]) }
     fn vfmadd231ps_bcst(&mut self, c: u8, b: u8, m: MemOp) -> &mut Self {
@@ -282,16 +283,35 @@ impl Avx512Emit {
     fn vcvttps2dq(&mut self, d: u8, s: u8) -> &mut Self { self.r512(1, 2, 0x5B, [d, 0, s]) }
     fn vrndscaleps(&mut self, d: u8, s: u8, imm: u8) -> &mut Self { self.vrr_imm([3, 1, 2, 0x08], [d, 0, s], imm) }
     fn vcmpps_k1(&mut self, a: u8, b: u8, pred: u8) -> &mut Self { self.vrr_imm([1, 0, 2, 0xC2], [1, a, b], pred) }
-    fn vblendmps_k1(&mut self, d: u8, f_val: u8, t_val: u8) -> &mut Self { self.rll([2, 1, 2, 0x65], [d, f_val, t_val], 1) }
+    fn vblendmps_k1(&mut self, d: u8, f_val: u8, t_val: u8) -> &mut Self {
+        self.rll([2, 1, 2, 0x65], [d, f_val, t_val], 1)
+    }
+    fn vmovdqu_ld(&mut self, pp: u8, ll: u8, d: u8, m: MemOp) -> &mut Self {
+        self.vmem_plain([1, pp, ll, 0x6F], [d, 0], m, 0, if ll == 2 { 64 } else { 32 })
+    }
+    fn vpbroadcastd_mem(&mut self, ll: u8, d: u8, m: MemOp) -> &mut Self {
+        self.vmem_plain([2, 1, ll, 0x58], [d, 0], m, 0, 4)
+    }
+    fn vpbroadcastd_rip(&mut self, ll: u8, d: u8, bits: u32) -> &mut Self {
+        if bits == 0 { self.rll([1, 1, ll, 0xEF], [d, d, d], 0) } else { self.emit_rip_bcast32(0x58, ll, d, bits) }
+    }
+    fn vbin32(&mut self, ll: u8, map: u8, op: u8, d: u8, a: u8, b: u8) -> &mut Self {
+        self.rll([map, 1, ll, op], [d, a, b], 0)
+    }
+    fn vshift32_imm(&mut self, ll: u8, subop: u8, d: u8, s: u8, imm: u8) -> &mut Self {
+        self.vrr_imm([1, 1, ll, 0x72], [subop, d, s], imm)
+    }
+    fn vpcmpeqd_k1(&mut self, ll: u8, a: u8, b: u8) -> &mut Self { self.rll([1, 1, ll, 0x76], [1, a, b], 0) }
+    fn vpcmpd_k1(&mut self, ll: u8, unsigned: bool, a: u8, b: u8, pred: u8) -> &mut Self {
+        self.vrr_imm([3, 1, ll, if unsigned { 0x1E } else { 0x1F }], [1, a, b], pred)
+    }
+    fn vpcmpeqb_k1(&mut self, ll: u8, a: u8, b: u8) -> &mut Self { self.rll([1, 1, ll, 0x74], [1, a, b], 0) }
     fn finalize_f32_pool(&mut self) {
         if self.f32_pool.is_empty() { return; }
-        self.align(4);
-        let base = self.code.len();
-        for &c in &self.f32_pool { self.code.extend_from_slice(&c.to_le_bytes()); }
-        for &(off, idx) in &self.f32_patches {
-            let d = (base.saturating_add(idx.saturating_mul(4)) as isize) - ((off + 4) as isize);
-            if let Some(s) = self.code.get_mut(off..off + 4) { s.copy_from_slice(&(d as i32).to_le_bytes()); }
-        }
+        let pool = &self.f32_pool;
+        x86_finalize_rip_pool(&mut self.code, 4, &self.f32_patches, |code| {
+            for &c in pool { code.extend_from_slice(&c.to_le_bytes()); }
+        });
     }
 }
 
@@ -327,7 +347,7 @@ struct F32Plan {
 
 fn build_f32_plan(k: &Kernel, budget: RegBudget) -> Res<F32Plan> {
     if k.bufs.is_empty() || k.bufs.len() > 5 { return Err(berr("f32 kernel requires 1..=5 buffers")); }
-    let lanes = k.bufs[0].lanes;
+    let lanes = k.bufs.first().ok_or_else(|| berr("empty f32 bufs"))?.lanes;
     if lanes != 8 && lanes != 16 { return Err(berr("avx512 f32 kernel requires 8 or 16 lanes")); }
     if k.bufs.iter().any(|b| b.elem_ty != ElemTy::F32 || b.lanes != lanes
         || matches!(b.access, BufAccess::LookupTable(_))) {
@@ -337,7 +357,11 @@ fn build_f32_plan(k: &Kernel, budget: RegBudget) -> Res<F32Plan> {
     for b in &k.bufs {
         if b.access != BufAccess::MutNoAlias { continue; }
         let mut g = vec![usize::MAX; usize::from(lanes)];
-        for o in &k.outputs { if o.buf == b.id && usize::from(o.lane) < g.len() { g[usize::from(o.lane)] = o.val; } }
+        for o in &k.outputs {
+            if o.buf == b.id {
+                if let Some(sl) = g.get_mut(usize::from(o.lane)) { *sl = o.val; }
+            }
+        }
         if g.iter().all(|&x| x != usize::MAX) { out_groups.push((b.id, g)); }
     }
     if out_groups.is_empty() { return Err(berr("f32 kernel has no complete output vector")); }
@@ -346,8 +370,9 @@ fn build_f32_plan(k: &Kernel, budget: RegBudget) -> Res<F32Plan> {
     fn lower_vec(k: &Kernel, ids: &[NodeId], memo: &mut Vec<(Vec<NodeId>, usize)>,
         steps: &mut Vec<(usize, F32Step)>) -> Res<usize> {
         if let Some(&(_, v)) = memo.iter().find(|(m, _)| m.as_slice() == ids) { return Ok(v); }
-        let o0 = *k.nodes.get(ids[0]).ok_or(CompileError::InvalidNode(ids[0]))?;
-        for &id in &ids[1..] {
+        let id0 = *ids.first().ok_or(CompileError::InvalidNode(0))?;
+        let o0 = *k.nodes.get(id0).ok_or(CompileError::InvalidNode(id0))?;
+        for &id in ids.get(1..).unwrap_or(&[]) {
             let op = *k.nodes.get(id).ok_or(CompileError::InvalidNode(id))?;
             if std::mem::discriminant(&op) != std::mem::discriminant(&o0) {
                 return Err(berr("non-uniform f32 lane expression"));
@@ -355,7 +380,7 @@ fn build_f32_plan(k: &Kernel, budget: RegBudget) -> Res<F32Plan> {
         }
         let step = match o0 {
             Op::FConst(bits) => {
-                if !ids[1..].iter().all(|&i| k.nodes.get(i) == Some(&Op::FConst(bits))) {
+                if !ids.get(1..).unwrap_or(&[]).iter().all(|&i| k.nodes.get(i) == Some(&Op::FConst(bits))) {
                     return Err(berr("non-uniform f32 constant across lanes"));
                 }
                 F32Step::Const(bits)
@@ -372,9 +397,9 @@ fn build_f32_plan(k: &Kernel, budget: RegBudget) -> Res<F32Plan> {
             | Op::FCmp(..) => {
                 let (mut a, mut b) = (Vec::with_capacity(ids.len()), Vec::with_capacity(ids.len()));
                 for &id in ids {
-                    let (ch, _) = k.nodes[id].children();
-                    a.push(ch[0]);
-                    b.push(ch[1]);
+                    let ([c0, c1, _], _) = k.nodes.get(id).ok_or(CompileError::InvalidNode(id))?.children();
+                    a.push(c0);
+                    b.push(c1);
                 }
                 let (va, vb) = (lower_vec(k, &a, memo, steps)?, lower_vec(k, &b, memo, steps)?);
                 match o0 {
@@ -391,17 +416,21 @@ fn build_f32_plan(k: &Kernel, budget: RegBudget) -> Res<F32Plan> {
             Op::FFma(..) | Op::Select { .. } => {
                 let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
                 for &id in ids {
-                    let (ch, _) = k.nodes[id].children();
-                    a.push(ch[0]);
-                    b.push(ch[1]);
-                    c.push(ch[2]);
+                    let ([c0, c1, c2], _) = k.nodes.get(id).ok_or(CompileError::InvalidNode(id))?.children();
+                    a.push(c0);
+                    b.push(c1);
+                    c.push(c2);
                 }
                 let (va, vb, vc) = (lower_vec(k, &a, memo, steps)?,
                     lower_vec(k, &b, memo, steps)?, lower_vec(k, &c, memo, steps)?);
                 if matches!(o0, Op::FFma(..)) { F32Step::Fma(va, vb, vc) } else { F32Step::Sel(va, vb, vc) }
             }
             Op::FSqrt(_) | Op::FNeg(_) | Op::FAbs(_) => {
-                let a: Vec<NodeId> = ids.iter().map(|&id| k.nodes[id].children().0[0]).collect();
+                let mut a = Vec::with_capacity(ids.len());
+                for &id in ids {
+                    let ([c0, _, _], _) = k.nodes.get(id).ok_or(CompileError::InvalidNode(id))?.children();
+                    a.push(c0);
+                }
                 let va = lower_vec(k, &a, memo, steps)?;
                 match o0 {
                     Op::FSqrt(_) => F32Step::Sqrt(va),
@@ -431,7 +460,9 @@ fn build_f32_plan(k: &Kernel, budget: RegBudget) -> Res<F32Plan> {
             F32Step::Fma(a, b, c) | F32Step::Sel(a, b, c) => [Some(a), Some(b), Some(c)],
             F32Step::Load(..) | F32Step::Const(_) => [None, None, None],
         };
-        for u in uses.into_iter().flatten() { last[u] = last[u].max(si); }
+        for u in uses.into_iter().flatten() {
+            if let Some(sl) = last.get_mut(u) { *sl = (*sl).max(si); }
+        }
     }
     let max_v = 30usize;
     let (mut free, mut active, mut phys, mut peak) = ((0..max_v as u8).rev().collect::<Vec<_>>(),
@@ -442,12 +473,12 @@ fn build_f32_plan(k: &Kernel, budget: RegBudget) -> Res<F32Plan> {
                 peak_gprs: k.bufs.len(), max_gprs: budget.max_gprs,
                 peak_vecs: active.len() + 1, max_vecs: max_v,
             })?;
-            phys[vid] = r;
+            if let Some(sl) = phys.get_mut(vid) { *sl = r; }
             active.push((vid, r));
             peak = peak.max(active.len());
         }
         active.retain(|&(av, ar)| {
-            let keep = last[av] > si;
+            let keep = last.get(av).copied().unwrap_or(0) > si;
             if !keep { free.push(ar); }
             keep
         });
@@ -459,34 +490,36 @@ fn emit_f32_plan_body(e: &mut Avx512Emit, plan: &F32Plan, disp_bytes: i32) {
     const TMP_SIGN: u8 = 30;
     const TMP_SCR: u8 = 31;
     let is_512 = plan.lanes == 16;
+    let pr = |v: usize| plan.phys.get(v).copied().unwrap_or(0);
+    let arg_r = |buf: u8| X86_ARGS.get(usize::from(buf)).copied().unwrap_or(0);
     for &(vid, st) in &plan.steps {
-        let d = plan.phys[vid];
+        let d = pr(vid);
         match st {
             F32Step::Load(buf) => {
-                let m = MemOp::bd(X86_ARGS[usize::from(buf)], disp_bytes);
+                let m = MemOp::bd(arg_r(buf), disp_bytes);
                 if is_512 { e.vmovups_ld(d, m, false); } else { e.vmovups256_ld(d, m); }
             }
             F32Step::Store(buf, v) => {
-                let m = MemOp::bd(X86_ARGS[usize::from(buf)], disp_bytes);
-                let s = plan.phys[v];
+                let m = MemOp::bd(arg_r(buf), disp_bytes);
+                let s = pr(v);
                 if is_512 { e.vmovups_st(m, s, false); } else { e.vmovups256_st(m, s); }
             }
             F32Step::Const(bits) => { e.vbroadcastss_rip(d, bits); }
-            F32Step::Add(a, b) => { e.vaddps(d, plan.phys[a], plan.phys[b]); }
-            F32Step::Sub(a, b) => { e.vsubps(d, plan.phys[a], plan.phys[b]); }
-            F32Step::Mul(a, b) => { e.vmulps(d, plan.phys[a], plan.phys[b]); }
-            F32Step::Div(a, b) => { e.vdivps(d, plan.phys[a], plan.phys[b]); }
-            F32Step::Max(a, b) => { e.vmaxps(d, plan.phys[a], plan.phys[b]); }
-            F32Step::Min(a, b) => { e.vminps(d, plan.phys[a], plan.phys[b]); }
-            F32Step::Sqrt(a) => { e.vsqrtps(d, plan.phys[a]); }
+            F32Step::Add(a, b) => { e.vaddps(d, pr(a), pr(b)); }
+            F32Step::Sub(a, b) => { e.vsubps(d, pr(a), pr(b)); }
+            F32Step::Mul(a, b) => { e.vmulps(d, pr(a), pr(b)); }
+            F32Step::Div(a, b) => { e.vdivps(d, pr(a), pr(b)); }
+            F32Step::Max(a, b) => { e.vmaxps(d, pr(a), pr(b)); }
+            F32Step::Min(a, b) => { e.vminps(d, pr(a), pr(b)); }
+            F32Step::Sqrt(a) => { e.vsqrtps(d, pr(a)); }
             F32Step::Neg(a) => {
-                e.vbroadcastss_rip(TMP_SIGN, 0x8000_0000).vpxord(d, plan.phys[a], TMP_SIGN);
+                e.vbroadcastss_rip(TMP_SIGN, 0x8000_0000).vpxord(d, pr(a), TMP_SIGN);
             }
             F32Step::Abs(a) => {
-                e.vbroadcastss_rip(TMP_SIGN, 0x8000_0000).vpandnd(d, TMP_SIGN, plan.phys[a]);
+                e.vbroadcastss_rip(TMP_SIGN, 0x8000_0000).vpandnd(d, TMP_SIGN, pr(a));
             }
             F32Step::Fma(a, b, c) => {
-                let (ra, rb, rc) = (plan.phys[a], plan.phys[b], plan.phys[c]);
+                let (ra, rb, rc) = (pr(a), pr(b), pr(c));
                 if d == rc { e.vfmadd231ps_rr(d, ra, rb); }
                 else if d == ra { e.vmovaps(TMP_SCR, ra).vmovaps(d, rc).vfmadd231ps_rr(d, TMP_SCR, rb); }
                 else if d == rb { e.vmovaps(TMP_SCR, rb).vmovaps(d, rc).vfmadd231ps_rr(d, ra, TMP_SCR); }
@@ -497,15 +530,15 @@ fn emit_f32_plan_body(e: &mut Avx512Emit, plan: &F32Plan, disp_bytes: i32) {
                     CmpKind::Eq => 0, CmpKind::Lt | CmpKind::Ult => 1, CmpKind::Le | CmpKind::Ule => 2,
                     CmpKind::Ne => 4, CmpKind::Gt | CmpKind::Ugt => 14, CmpKind::Ge | CmpKind::Uge => 13,
                 };
-                e.vcmpps_k1(plan.phys[a], plan.phys[b], pred)
+                e.vcmpps_k1(pr(a), pr(b), pred)
                     .vxorps(TMP_SCR, TMP_SCR, TMP_SCR)
                     .vbroadcastss_rip(TMP_SIGN, 1.0_f32.to_bits())
                     .vblendmps_k1(d, TMP_SCR, TMP_SIGN);
             }
             F32Step::Sel(c, t, f) => {
                 e.vxorps(TMP_SCR, TMP_SCR, TMP_SCR)
-                    .vcmpps_k1(plan.phys[c], TMP_SCR, 4)
-                    .vblendmps_k1(d, plan.phys[f], plan.phys[t]);
+                    .vcmpps_k1(pr(c), TMP_SCR, 4)
+                    .vblendmps_k1(d, pr(f), pr(t));
             }
         }
     }
@@ -529,7 +562,9 @@ pub(crate) fn emit_x86_avx512_f32_module(k: &Kernel, _s: &ScheduleReport,
     e.align(16);
     let top2 = e.code.len();
     for (i, b) in k.bufs.iter().enumerate() {
-        if b.access == BufAccess::ReadOnly { e.prefetcht0(MemOp::bd(X86_ARGS[i], 512)); }
+        if b.access == BufAccess::ReadOnly {
+            if let Some(&arg) = X86_ARGS.get(i) { e.prefetcht0(MemOp::bd(arg, 512)); }
+        }
     }
     emit_f32_plan_body(&mut e, &plan, 0);
     emit_f32_plan_body(&mut e, &plan, stride);
@@ -1592,4 +1627,573 @@ pub fn compile_uopc_sgemm_elf(budget: RegBudget) -> Res<CompiledTensorObject> {
         tile: crate::tensor::plan_gemm_tiles(budget)?,
     };
     compile_tensor_to_elf(&tk)
+}
+
+// =============================================================================
+// Part 3: Multi-Width EVEX k-Mask Horizontal Ballot (8/16 x u32) & Prefix-Tzcnt (32/64 x u8)
+// =============================================================================
+
+#[derive(Clone, Copy)]
+enum HorizOp {
+    Load32(u8, i32),
+    Broadcast32(u8, i32),
+    Bin32(u8, u8),
+    Shift32(u8, u8),
+}
+
+#[derive(Clone, Copy)]
+struct HorizStep { op: HorizOp, dst: u8, src: [u8; 2] }
+
+enum HorizPlan {
+    Ballot32 {
+        ll: u8,
+        mask_u8: bool,
+        out_buf: u8,
+        ck: CmpKind,
+        unsigned: bool,
+        lhs: u8,
+        rhs: u8,
+        consts: Vec<(u8, u32)>,
+        steps: Vec<HorizStep>,
+    },
+    EqPrefixU8 {
+        ll: u8,
+        is_64: bool,
+        buf_a: u8,
+        buf_b: u8,
+        out_buf: u8,
+    },
+}
+
+fn horiz_const(k: &Kernel, id: NodeId) -> Option<i64> {
+    match k.nodes.get(id).copied() {
+        Some(Op::Const(c)) => Some(c),
+        _ => None,
+    }
+}
+
+fn horiz_dom(ds: &[Domain], id: NodeId) -> Domain {
+    ds.get(id).copied().unwrap_or_else(Domain::top)
+}
+
+fn strip_masks(k: &Kernel, mut id: NodeId, masks: &[i64]) -> NodeId {
+    for _ in 0..4 {
+        let Some(Op::BitAnd(a, b)) = k.nodes.get(id).copied() else { break };
+        if horiz_const(k, b).is_some_and(|c| masks.contains(&c)) { id = a; }
+        else if horiz_const(k, a).is_some_and(|c| masks.contains(&c)) { id = b; }
+        else { break; }
+    }
+    id
+}
+
+fn pow2_bit_pos(c: i64, limit: usize) -> Option<usize> {
+    let u = c as u64;
+    let tz = u.trailing_zeros() as usize;
+    (u.is_power_of_two() && tz < limit).then_some(tz)
+}
+
+fn collect_horiz_bits(k: &Kernel, root: NodeId, lanes: usize) -> Option<Vec<NodeId>> {
+    let acc_masks: &[i64] = if lanes <= 32 { &[0xFFFF_FFFF, -1] } else { &[-1] };
+    let mut slots = vec![usize::MAX; lanes];
+    let mut stack = vec![root];
+    while let Some(raw) = stack.pop() {
+        let id = strip_masks(k, raw, acc_masks);
+        let (bit, val) = match *k.nodes.get(id)? {
+            Op::Const(0) => continue,
+            Op::BitOr(a, b) | Op::Add(a, b) => { stack.push(a); stack.push(b); continue; }
+            Op::Shl(c, s) if usize::from(s) < lanes => (usize::from(s), c),
+            Op::Mul(a, b) => {
+                if let Some(bt) = horiz_const(k, b).and_then(|v| pow2_bit_pos(v, lanes)) { (bt, a) }
+                else if let Some(bt) = horiz_const(k, a).and_then(|v| pow2_bit_pos(v, lanes)) { (bt, b) }
+                else { return None; }
+            }
+            Op::Select { cond, t_val, f_val } if horiz_const(k, f_val) == Some(0) => {
+                (horiz_const(k, t_val).and_then(|v| pow2_bit_pos(v, lanes))?, cond)
+            }
+            Op::Cmp(..) => (0, id),
+            _ => {
+                let s0 = strip_masks(k, id, &[1]);
+                if matches!(k.nodes.get(s0), Some(Op::Cmp(..))) { (0, s0) } else { return None; }
+            }
+        };
+        if slots[bit] != usize::MAX { return None; }
+        slots[bit] = strip_masks(k, val, &[0xFFFF_FFFF, 1, -1]);
+    }
+    (!slots.contains(&usize::MAX)).then_some(slots)
+}
+
+fn match_vec_op(k: &Kernel, ids: &[NodeId]) -> Option<(Op<NodeId>, Vec<NodeId>, Vec<NodeId>)> {
+    let o0 = *k.nodes.get(*ids.first()?)?;
+    let (mut a0, mut a1) = (Vec::with_capacity(ids.len()), Vec::with_capacity(ids.len()));
+    for &id in ids {
+        let op = *k.nodes.get(id)?;
+        if std::mem::discriminant(&op) != std::mem::discriminant(&o0) || !match (o0, op) {
+            (Op::Shl(_, a), Op::Shl(_, b)) | (Op::Shr(_, a), Op::Shr(_, b))
+            | (Op::Ushr(_, a), Op::Ushr(_, b)) => a == b,
+            (Op::Cmp(a, ..), Op::Cmp(b, ..)) => a == b,
+            (Op::Const(a), Op::Const(b)) => a == b,
+            _ => true,
+        } {
+            return None;
+        }
+        let (kids, n) = op.children();
+        if n > 0 { a0.push(kids[0]); }
+        if n > 1 { a1.push(kids[1]); }
+    }
+    Some((o0, a0, a1))
+}
+
+fn try_plan_eq_prefix(k: &Kernel, out_buf: u8, root: NodeId, lanes: usize) -> Option<HorizPlan> {
+    let Op::Tzcnt(diff) = *k.nodes.get(strip_masks(k, root, &[0xFFFF_FFFF, -1]))? else { return None; };
+    let (mask_root, want_ck) = if lanes == 64 {
+        let inv = strip_masks(k, diff, &[-1]);
+        match *k.nodes.get(inv)? {
+            Op::BitXor(a, b) if horiz_const(k, b) == Some(-1) => (a, CmpKind::Eq),
+            Op::BitXor(a, b) if horiz_const(k, a) == Some(-1) => (b, CmpKind::Eq),
+            Op::Sub(a, b) if horiz_const(k, a) == Some(-1) => (b, CmpKind::Eq),
+            _ => (inv, CmpKind::Ne),
+        }
+    } else {
+        match *k.nodes.get(diff)? {
+            Op::BitXor(a, b) if horiz_const(k, b) == Some(XOR32_SENT) => (a, CmpKind::Eq),
+            Op::BitXor(a, b) if horiz_const(k, a) == Some(XOR32_SENT) => (b, CmpKind::Eq),
+            Op::BitOr(a, b) | Op::Add(a, b)
+                if horiz_const(k, b) == Some(SENT32) || horiz_const(k, a) == Some(SENT32) =>
+            {
+                let inner = if horiz_const(k, b) == Some(SENT32) { a } else { b };
+                let inv = strip_masks(k, inner, &[0xFFFF_FFFF, -1]);
+                match *k.nodes.get(inv)? {
+                    Op::BitXor(x, y) if matches!(horiz_const(k, y), Some(-1 | 0xFFFF_FFFF)) => (x, CmpKind::Eq),
+                    Op::BitXor(x, y) if matches!(horiz_const(k, x), Some(-1 | 0xFFFF_FFFF)) => (y, CmpKind::Eq),
+                    Op::Sub(x, y) if matches!(horiz_const(k, x), Some(-1 | 0xFFFF_FFFF)) => (y, CmpKind::Eq),
+                    _ => (inv, CmpKind::Ne),
+                }
+            }
+            _ => return None,
+        }
+    };
+    let terms = collect_horiz_bits(k, mask_root, lanes)?;
+    let (mut ba, mut bb) = (u8::MAX, u8::MAX);
+    for (lane, &tid) in terms.iter().enumerate() {
+        let Op::Cmp(ck, raw_x, raw_y) = *k.nodes.get(tid)? else { return None; };
+        if ck != want_ck { return None; }
+        let x = strip_masks(k, raw_x, &[0xFF, 0xFFFF_FFFF, -1]);
+        let y = strip_masks(k, raw_y, &[0xFF, 0xFFFF_FFFF, -1]);
+        let (Op::Load { mem: mx, buf: bx, lane: lx }, Op::Load { mem: my, buf: by, lane: ly }) =
+            (*k.nodes.get(x)?, *k.nodes.get(y)?) else { return None; };
+        if k.nodes.get(mx) != Some(&Op::MemInit) || k.nodes.get(my) != Some(&Op::MemInit)
+            || usize::from(lx) != lane || usize::from(ly) != lane
+        {
+            return None;
+        }
+        if lane == 0 { (ba, bb) = (bx, by); }
+        else if (bx, by) != (ba, bb) && (bx, by) != (bb, ba) { return None; }
+    }
+    for b in [ba, bb] {
+        let d = k.bufs.get(b as usize)?;
+        if d.access != BufAccess::ReadOnly || d.elem_ty != ElemTy::U8 || usize::from(d.lanes) != lanes {
+            return None;
+        }
+    }
+    Some(HorizPlan::EqPrefixU8 {
+        ll: if lanes == 64 { 2 } else { 1 },
+        is_64: lanes == 64,
+        buf_a: ba,
+        buf_b: bb,
+        out_buf,
+    })
+}
+
+struct BallotCtx<'a> {
+    k: &'a Kernel,
+    ds: &'a [Domain],
+    nf: Vec<bool>,
+    lanes: usize,
+    memo: Vec<(Vec<NodeId>, usize)>,
+    consts: Vec<(usize, u32)>,
+    steps: Vec<(HorizOp, usize, [usize; 2])>,
+    next_v: usize,
+}
+
+impl<'a> BallotCtx<'a> {
+    fn push(&mut self, op: HorizOp, src: [usize; 2]) -> usize {
+        let v = self.next_v;
+        self.next_v += 1;
+        self.steps.push((op, v, src));
+        v
+    }
+    fn get_const(&mut self, val: u32) -> usize {
+        if let Some(&(v, _)) = self.consts.iter().find(|&&(_, c)| c == val) { return v; }
+        let v = self.next_v;
+        self.next_v += 1;
+        self.consts.push((v, val));
+        v
+    }
+    fn match_vec(&mut self, ids: &[NodeId]) -> Option<usize> {
+        if let Some(&(_, v)) = self.memo.iter().find(|(m, _)| m.as_slice() == ids) { return Some(v); }
+        if ids.iter().any(|&i| self.nf[i] && {
+            let d = horiz_dom(self.ds, i);
+            !d.fits_i32() && !d.fits_u32()
+        }) {
+            return None;
+        }
+        let o0 = *self.k.nodes.get(*ids.first()?)?;
+        let r = match o0 {
+            Op::Const(c) if ids[1..].iter().all(|&i| horiz_const(self.k, i) == Some(c)) => {
+                self.get_const(c as u32)
+            }
+            Op::Load { mem, buf, lane } if self.k.nodes.get(mem) == Some(&Op::MemInit) => {
+                let bd = self.k.bufs.get(buf as usize)?;
+                if !matches!(bd.elem_ty, ElemTy::I32 | ElemTy::U32) { return None; }
+                let dp = i32::from(lane) * 4;
+                if ids[1..].iter().all(|&x| self.k.nodes.get(x) == Some(&o0)) {
+                    self.push(HorizOp::Broadcast32(buf, dp), [usize::MAX; 2])
+                } else if usize::from(lane) + self.lanes <= usize::from(bd.lanes)
+                    && (1..self.lanes).all(|i| {
+                        self.k.nodes.get(ids[i]) == Some(&Op::Load { mem, buf, lane: lane + i as u8 })
+                    })
+                {
+                    self.push(HorizOp::Load32(buf, dp), [usize::MAX; 2])
+                } else {
+                    return None;
+                }
+            }
+            Op::Add(..) | Op::Sub(..) | Op::BitAnd(..) | Op::BitOr(..) | Op::BitXor(..) | Op::Mul(..) => {
+                let (_, la, lb) = match_vec_op(self.k, ids)?;
+                let is_all_u32_mask = |v: &[NodeId]| {
+                    v.iter().all(|&x| matches!(horiz_const(self.k, x), Some(0xFFFF_FFFF | -1)))
+                };
+                if matches!(o0, Op::BitAnd(..)) && is_all_u32_mask(&lb) {
+                    self.match_vec(&la)?
+                } else if matches!(o0, Op::BitAnd(..)) && is_all_u32_mask(&la) {
+                    self.match_vec(&lb)?
+                } else {
+                    let (va, vb) = (self.match_vec(&la)?, self.match_vec(&lb)?);
+                    let (map, op) = match o0 {
+                        Op::Add(..) => (1, 0xFE),
+                        Op::Sub(..) => (1, 0xFA),
+                        Op::BitAnd(..) => (1, 0xDB),
+                        Op::BitOr(..) => (1, 0xEB),
+                        Op::BitXor(..) => (1, 0xEF),
+                        _ => (2, 0x40),
+                    };
+                    self.push(HorizOp::Bin32(map, op), [va, vb])
+                }
+            }
+            Op::Shl(_, sh) | Op::Shr(_, sh) | Op::Ushr(_, sh) => {
+                let (_, la, _) = match_vec_op(self.k, ids)?;
+                if sh == 0 {
+                    self.match_vec(&la)?
+                } else if matches!(o0, Op::Shl(..)) {
+                    if sh >= 32 { return None; }
+                    let va = self.match_vec(&la)?;
+                    self.push(HorizOp::Shift32(6, sh), [va, usize::MAX])
+                } else if matches!(o0, Op::Ushr(..)) {
+                    if sh >= 32 || !la.iter().all(|&i| horiz_dom(self.ds, i).fits_u32()) { return None; }
+                    let va = self.match_vec(&la)?;
+                    self.push(HorizOp::Shift32(2, sh), [va, usize::MAX])
+                } else {
+                    if sh == 32 {
+                        if let Some((Op::Shl(_, 32), inner, _)) = match_vec_op(self.k, &la) {
+                            let res = self.match_vec(&inner)?;
+                            self.memo.push((ids.to_vec(), res));
+                            return Some(res);
+                        }
+                    }
+                    let is_u = la.iter().all(|&i| {
+                        let d = horiz_dom(self.ds, i);
+                        d.is_nonneg() && d.fits_u32()
+                    });
+                    if !is_u && !la.iter().all(|&i| horiz_dom(self.ds, i).fits_i32()) { return None; }
+                    if sh >= 32 {
+                        if is_u { self.get_const(0) } else {
+                            let va = self.match_vec(&la)?;
+                            self.push(HorizOp::Shift32(4, 31), [va, usize::MAX])
+                        }
+                    } else {
+                        let va = self.match_vec(&la)?;
+                        self.push(HorizOp::Shift32(if is_u { 2 } else { 4 }, sh), [va, usize::MAX])
+                    }
+                }
+            }
+            _ => return None,
+        };
+        self.memo.push((ids.to_vec(), r));
+        Some(r)
+    }
+}
+
+fn try_plan_ballot(
+    k: &Kernel, s: &ScheduleReport, ds: &[Domain], out_buf: u8, root: NodeId, lanes: usize,
+) -> Option<HorizPlan> {
+    let root_masks: &[i64] = if lanes == 8 { &[0xFFFF_FFFF, 0xFF, -1] } else { &[0xFFFF_FFFF, 0xFFFF, -1] };
+    let conds = collect_horiz_bits(k, strip_masks(k, root, root_masks), lanes)?;
+    let (Op::Cmp(ck, ..), la, lb) = match_vec_op(k, &conds)? else { return None; };
+    let ai = la.iter().chain(&lb).all(|&id| horiz_dom(ds, id).fits_i32());
+    let au = la.iter().chain(&lb).all(|&id| horiz_dom(ds, id).fits_u32());
+    if (!ai || ck.is_unsigned()) && !au { return None; }
+    let unsigned = ck.is_unsigned() || !ai;
+    let mut seeds = Vec::with_capacity(la.len() + lb.len());
+    seeds.extend_from_slice(&la);
+    seeds.extend_from_slice(&lb);
+    let nf = crate::isa::compute_nf(k, s, seeds.iter().copied());
+    let mut ctx = BallotCtx { k, ds, nf, lanes, memo: vec![], consts: vec![], steps: vec![], next_v: 0 };
+    let (vl, vr) = (ctx.match_vec(&la)?, ctx.match_vec(&lb)?);
+    let (lim, nc) = (30usize, ctx.consts.len());
+    if nc >= lim { return None; }
+    let (mut phys, mut last) = (vec![255u8; ctx.next_v], vec![0usize; ctx.next_v]);
+    for (i, &(v, _)) in ctx.consts.iter().enumerate() {
+        if let Some(sl) = phys.get_mut(v) { *sl = i as u8; }
+    }
+    let consts: Vec<(u8, u32)> = ctx.consts.iter().enumerate().map(|(i, &(_, c))| (i as u8, c)).collect();
+    for (si, &(_, _, src)) in ctx.steps.iter().enumerate() {
+        for sv in src {
+            if sv != usize::MAX {
+                if let Some(sl) = last.get_mut(sv) { *sl = (*sl).max(si); }
+            }
+        }
+    }
+    *last.get_mut(vl)? = ctx.steps.len();
+    *last.get_mut(vr)? = ctx.steps.len();
+    let mut free: Vec<u8> = (nc as u8..lim as u8).rev().collect();
+    let mut steps = Vec::with_capacity(ctx.steps.len());
+    for (si, &(op, dst, [s0, s1])) in ctx.steps.iter().enumerate() {
+        let mut psrc = [0u8; 2];
+        for (j, sv) in [s0, s1].into_iter().enumerate() {
+            if sv != usize::MAX {
+                let pv = *phys.get(sv)?;
+                if let Some(ps) = psrc.get_mut(j) { *ps = pv; }
+                if pv >= nc as u8 && last.get(sv).copied() == Some(si) && (j == 0 || s0 != sv) {
+                    free.push(pv);
+                }
+            }
+        }
+        let pd = free.pop()?;
+        *phys.get_mut(dst)? = pd;
+        if last.get(dst).copied().unwrap_or(0) <= si { free.push(pd); }
+        steps.push(HorizStep { op, dst: pd, src: psrc });
+    }
+    Some(HorizPlan::Ballot32 {
+        ll: if lanes == 16 { 2 } else { 1 },
+        mask_u8: lanes == 8,
+        out_buf,
+        ck,
+        unsigned,
+        lhs: *phys.get(vl)?,
+        rhs: *phys.get(vr)?,
+        consts,
+        steps,
+    })
+}
+
+fn emit_horiz_consts(e: &mut Avx512Emit, plan: &HorizPlan) {
+    if let HorizPlan::Ballot32 { ll, consts, .. } = plan {
+        for &(reg, bits) in consts { e.vpbroadcastd_rip(*ll, reg, bits); }
+    }
+}
+
+fn emit_horiz_body(e: &mut Avx512Emit, k: &Kernel, plan: &HorizPlan, blk: i32) {
+    match plan {
+        HorizPlan::Ballot32 { ll, mask_u8, out_buf, ck, unsigned, lhs, rhs, steps, .. } => {
+            let bb_of = |buf: u8| k.bufs.get(usize::from(buf)).map_or(0, |b| b.block_bytes() as i32);
+            let arg_r = |buf: u8| X86_ARGS.get(usize::from(buf)).copied().unwrap_or(0);
+            for &HorizStep { op, dst, src: [s0, s1] } in steps {
+                match op {
+                    HorizOp::Load32(buf, dp) => {
+                        let off = blk * bb_of(buf) + dp;
+                        e.vmovdqu_ld(2, *ll, dst, MemOp::bd(arg_r(buf), off));
+                    }
+                    HorizOp::Broadcast32(buf, dp) => {
+                        let off = blk * bb_of(buf) + dp;
+                        e.vpbroadcastd_mem(*ll, dst, MemOp::bd(arg_r(buf), off));
+                    }
+                    HorizOp::Bin32(map, opc) => { e.vbin32(*ll, map, opc, dst, s0, s1); }
+                    HorizOp::Shift32(subop, imm) => { e.vshift32_imm(*ll, subop, dst, s0, imm); }
+                }
+            }
+            if *ck == CmpKind::Eq {
+                e.vpcmpeqd_k1(*ll, *lhs, *rhs);
+            } else {
+                let pred = match ck {
+                    CmpKind::Eq => 0,
+                    CmpKind::Lt | CmpKind::Ult => 1,
+                    CmpKind::Le | CmpKind::Ule => 2,
+                    CmpKind::Ne => 4,
+                    CmpKind::Ge | CmpKind::Uge => 5,
+                    CmpKind::Gt | CmpKind::Ugt => 6,
+                };
+                e.vpcmpd_k1(*ll, *unsigned, *lhs, *rhs, pred);
+            }
+            e.kmovw_eax_k1();
+            if *mask_u8 { e.and_eax_imm32(0xFF); }
+            let out_off = blk * bb_of(*out_buf);
+            e.mov_mr32(MemOp::bd(X86_ARGS[usize::from(*out_buf)], out_off), RAX);
+        }
+        HorizPlan::EqPrefixU8 { ll, is_64, buf_a, buf_b, out_buf } => {
+            let off_a = blk * (k.bufs[usize::from(*buf_a)].block_bytes() as i32);
+            let off_b = blk * (k.bufs[usize::from(*buf_b)].block_bytes() as i32);
+            let off_o = blk * (k.bufs[usize::from(*out_buf)].block_bytes() as i32);
+            e.vmovdqu_ld(3, *ll, 0, MemOp::bd(X86_ARGS[usize::from(*buf_a)], off_a))
+                .vmovdqu_ld(3, *ll, 1, MemOp::bd(X86_ARGS[usize::from(*buf_b)], off_b))
+                .vpcmpeqb_k1(*ll, 0, 1);
+            if *is_64 { e.kmovq_rax_k1().not_rax().tzcnt_rax(); }
+            else { e.kmovd_eax_k1().not_eax().tzcnt_eax(); }
+            e.mov_mr32(MemOp::bd(X86_ARGS[usize::from(*out_buf)], off_o), RAX);
+        }
+    }
+}
+
+pub(crate) fn try_emit_avx512_horiz_module(
+    k: &Kernel, s: &ScheduleReport, ds: &[Domain], pf_bytes: usize,
+) -> Res<Option<(RegAlloc, ModuleCode)>> {
+    let nb = k.bufs.len();
+    if k.outputs.len() != 1 || nb > 5 { return Ok(None); }
+    if k.bufs.iter().any(|b| matches!(b.access, BufAccess::LookupTable(_))) { return Ok(None); }
+    if k.bufs.iter().filter(|b| b.access == BufAccess::MutNoAlias).count() != 1 { return Ok(None); }
+    if s.order.iter().any(|&i| {
+        matches!(k.nodes.get(i), Some(Op::Store { .. } | Op::LoadLut { .. } | Op::BoundsCheck { .. }
+            | Op::Div(..) | Op::Rem(..)))
+            || matches!(k.nodes.get(i), Some(&Op::Load { mem, .. }) if k.nodes.get(mem) != Some(&Op::MemInit))
+    }) {
+        return Ok(None);
+    }
+    let o = k.outputs[0];
+    let Some(ob) = k.bufs.get(usize::from(o.buf)).filter(|b| {
+        b.access == BufAccess::MutNoAlias && b.lanes == 1 && o.lane == 0
+            && matches!(b.elem_ty, ElemTy::U32 | ElemTy::I32)
+    }) else {
+        return Ok(None);
+    };
+    let plan = try_plan_eq_prefix(k, ob.id, o.val, 64)
+        .or_else(|| try_plan_eq_prefix(k, ob.id, o.val, 32))
+        .or_else(|| try_plan_ballot(k, s, ds, ob.id, o.val, 16))
+        .or_else(|| try_plan_ballot(k, s, ds, ob.id, o.val, 8));
+    let Some(plan) = plan else { return Ok(None); };
+
+    let mut e = Avx512Emit::default();
+    emit_horiz_consts(&mut e, &plan);
+    emit_horiz_body(&mut e, k, &plan, 0);
+    e.vzeroupper().ret();
+    let k_size = e.code.len() as u64;
+
+    e.align(16);
+    let b_off = e.code.len() as u64;
+    let cnt = X86_ARGS[nb];
+    let jz = e.test_rr(cnt, cnt).jcc_ph(0x84);
+    emit_horiz_consts(&mut e, &plan);
+    let jb2 = e.cmp_ri(cnt, 2).jcc_ph(0x82);
+    e.align(16);
+    let top2 = e.code.len();
+    if pf_bytes > 0 {
+        let pf = pf_bytes as i32;
+        for (i, b) in k.bufs.iter().enumerate() {
+            if b.access == BufAccess::ReadOnly && b.lanes > 1 {
+                e.prefetcht0(MemOp::bd(X86_ARGS[i], pf));
+            }
+        }
+    }
+    emit_horiz_body(&mut e, k, &plan, 0);
+    emit_horiz_body(&mut e, k, &plan, 1);
+    for (i, b) in k.bufs.iter().enumerate() {
+        let step = (b.block_bytes() as i32) * 2;
+        if step > 0 { e.add_ri(X86_ARGS[i], step); }
+    }
+    e.sub_ri(cnt, 2).cmp_ri(cnt, 2).jcc_to(0x83, top2);
+    e.patch_jcc(jb2);
+    let jb1 = e.test_rr(cnt, cnt).jcc_ph(0x84);
+    emit_horiz_body(&mut e, k, &plan, 0);
+    e.patch_jcc(jb1);
+    e.patch_jcc(jz);
+    e.vzeroupper().ret();
+    let b_size = (e.code.len() as u64) - b_off;
+    e.finalize_f32_pool();
+
+    let syms = vec![
+        ElfSymbol { name: format!("zero_cc_{}", k.name), offset: 0, size: k_size },
+        ElfSymbol { name: format!("zero_cc_{}_batch", k.name), offset: b_off, size: b_size },
+    ];
+    let ra = RegAlloc {
+        node_reg: vec![None; k.nodes.len()],
+        buf_reg: X86_ARGS[..nb].to_vec(),
+        callee_saved: Vec::new(),
+        spills: 0,
+    };
+    Ok(Some((ra, (e.code, syms, Vec::new(), e.insns))))
+}
+
+#[cfg(test)]
+mod horiz_tests {
+    use super::*;
+    use crate::codegen::schedule_and_verify;
+    use crate::rust_fe::parse_rust_kernel;
+
+    fn emit_from_rust(src: &str) -> (Vec<u8>, Vec<ElfSymbol>, RegAlloc) {
+        let raw = parse_rust_kernel(src).expect("parse");
+        let k = crate::egraph::optimize_kernel(&raw).expect("opt");
+        let ds = k.infer_domains();
+        let sched = schedule_and_verify(&k, RegBudget { max_gprs: 32, max_vecs: 128 }).expect("sched");
+        let (ra, (code, syms, relocs, insns)) = try_emit_avx512_horiz_module(&k, &sched, &ds, 256)
+            .expect("emit")
+            .expect("matched avx512 horiz");
+        assert!(relocs.is_empty() && insns > 0 && ra.spills == 0);
+        let elf = emit_elf64_object(TargetIsa::X86_64, &code, &syms, &relocs).expect("elf");
+        let sum = verify_elf64_object(&elf).expect("verify");
+        assert!(sum.has_nonexec_gnu_stack && sum.rela_count == 0);
+        (code, syms, ra)
+    }
+
+    #[test]
+    fn avx512_horiz_ballot_8_and_16_and_eq_32_and_64() {
+        let b8 = "pub fn tag8(slots: &[u32; 8], mask: &[u32; 1], tag: &[u32; 1], out: &mut [u32; 1]) { \
+            let mut m: u32 = 0; \
+            for i in 0..8usize { m |= (((slots[i] & mask[0]) == tag[0]) as u32) << i; } \
+            out[0] = m; }";
+        let (c8, s8, _) = emit_from_rust(b8);
+        assert_eq!(s8[0].name, "zero_cc_tag8");
+        assert_eq!(s8[1].name, "zero_cc_tag8_batch");
+        // EVEX.256 vmovdqu32 + vpbroadcastd + vpandd + vpcmpeqd k1 + kmovw + and 0xFF
+        assert!(c8.windows(5).any(|w| w == [0x62, 0xF1, 0x7E, 0x28, 0x6F]));
+        assert!(c8.windows(5).any(|w| [w[0], w[1], w[2] & 0x87, w[3], w[4]] == [0x62, 0xF1, 0x05, 0x28, 0x76]));
+        assert!(c8.windows(4).any(|w| w == [0xC5, 0xF8, 0x93, 0xC1]));
+        assert!(c8.windows(5).any(|w| w == [0x25, 0xFF, 0x00, 0x00, 0x00]));
+
+        let b16 = "pub fn tag16(slots: &[u32; 16], mask: &[u32; 1], tag: &[u32; 1], out: &mut [u32; 1]) { \
+            let mut m: u32 = 0; \
+            for i in 0..16usize { m |= (((slots[i] & mask[0]) == tag[0]) as u32) << i; } \
+            out[0] = m; }";
+        let (c16, s16, _) = emit_from_rust(b16);
+        assert_eq!(s16[0].name, "zero_cc_tag16");
+        // EVEX.512 vmovdqu32 + vpcmpeqd k1 + kmovw (no 0xFF mask)
+        assert!(c16.windows(5).any(|w| w == [0x62, 0xF1, 0x7E, 0x48, 0x6F]));
+        assert!(c16.windows(5).any(|w| [w[0], w[1], w[2] & 0x87, w[3], w[4]] == [0x62, 0xF1, 0x05, 0x48, 0x76]));
+        assert!(c16.windows(4).any(|w| w == [0xC5, 0xF8, 0x93, 0xC1]));
+        assert!(!c16.windows(5).any(|w| w == [0x25, 0xFF, 0x00, 0x00, 0x00]));
+
+        let eq32 = "pub fn eq32(a: &[u8; 32], b: &[u8; 32], out: &mut [u32; 1]) { \
+            let mut eq: u32 = 0; \
+            for i in 0..32usize { eq |= ((a[i] == b[i]) as u32) << i; } \
+            out[0] = ((!eq as u64) | (1u64 << 32)).trailing_zeros(); }";
+        let (c32, _, _) = emit_from_rust(eq32);
+        assert!(c32.windows(5).any(|w| w == [0x62, 0xF1, 0x7F, 0x28, 0x6F]));
+        assert!(c32.windows(5).any(|w| w == [0x62, 0xF1, 0x7D, 0x28, 0x74]));
+        assert!(c32.windows(4).any(|w| w == [0xC5, 0xFB, 0x93, 0xC1]));
+        assert!(c32.windows(4).any(|w| w == [0xF3, 0x0F, 0xBC, 0xC0]));
+
+        let eq64 = "pub fn eq64(a: &[u8; 64], b: &[u8; 64], out: &mut [u32; 1]) { \
+            let mut eq: u64 = 0; \
+            for i in 0..64usize { eq |= ((a[i] == b[i]) as u64) << i; } \
+            out[0] = (!eq).trailing_zeros(); }";
+        let (c64, _, _) = emit_from_rust(eq64);
+        assert!(c64.windows(5).any(|w| w == [0x62, 0xF1, 0x7F, 0x48, 0x6F]));
+        assert!(c64.windows(5).any(|w| w == [0x62, 0xF1, 0x7D, 0x48, 0x74]));
+        assert!(c64.windows(5).any(|w| w == [0xC4, 0xE1, 0xFB, 0x93, 0xC1]));
+        assert!(c64.windows(5).any(|w| w == [0xF3, 0x48, 0x0F, 0xBC, 0xC0]));
+
+        let neq64 = "pub fn neq64(a: &[u8; 64], b: &[u8; 64], out: &mut [u32; 1]) { \
+            let mut neq: u64 = 0; \
+            for i in 0..64usize { neq |= ((a[i] != b[i]) as u64) << i; } \
+            out[0] = neq.trailing_zeros() as u32; }";
+        let (cn64, _, _) = emit_from_rust(neq64);
+        assert_eq!(c64, cn64);
+    }
 }

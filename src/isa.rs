@@ -1,11 +1,19 @@
 use crate::codegen::{remat_readonly_loads, schedule_and_verify, RegBudget, ScheduleReport};
-use crate::cpu_spec::CpuProfile;
-use crate::elf64::{elf64_exec_data_vaddr, emit_elf64_executable, emit_elf64_object, verify_elf64_executable,
+use crate::cpu_spec::{CpuProfile, SimdTier};
+use crate::elf64::{elf64_exec_data_vaddr, emit_elf64_object, emit_verified_elf64_exec,
   verify_elf64_object, ElfReloc, ElfSymbol, TargetIsa, ELF_EXEC_TEXT_VADDR, R_AARCH64_CALL26, R_X86_64_PLT32};
-use crate::ir::{BufAccess, BufDecl, CmpKind, CompileError, Domain, ElemTy, Kernel, NodeId, Op, LANES};
+use crate::ir::{
+  BufAccess, BufDecl, CmpKind, CompileError, Domain, ElemTy, Kernel, NodeId, Op, AVX2_U8_LANES, AVX512_U8_LANES, LANES,
+};
+use crate::x86_common::{
+  x86_finalize_rip_pool, x86_patch_rel32, x86_rel32_disp, R10, R12, R13, R14, R15, R8, R9, RBP, RBX, RCX, RDI, RDX,
+  RSI, SENT16, SENT32, X86_ARGS, X86_CALLEE_SAVED,
+};
+pub use crate::x86_common::{
+  x86_modrm, x86_rex_byte, x86_rex_sib, x86_rex_w, x86_sib, x86_vex3_word,
+};
 use crate::{optimize_kernel, rust_fe::parse_rust_kernel};
 const NO: usize = usize::MAX;
-const X86_ARGS: [u8; 6] = [7, 6, 2, 1, 8, 9];
 const CMP_CC: [(u8, u32); 10] = [
   (0x94, 1), (0x95, 0), (0x9C, 10), (0x9E, 12), (0x9F, 13), (0x9D, 11), (0x92, 2), (0x96, 8), (0x97, 9), (0x93, 3)];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -18,14 +26,12 @@ pub enum X86VectorMode {
   ScalarFallback,
 }
 impl X86VectorMode {
-  pub const fn as_str(self) -> &'static str { match self {
-    Self::HorizontalI32x8 => "HorizontalI32x8",
-    Self::HorizontalI64x4 => "HorizontalI64x4",
-    Self::Batch8U32x8 => "Batch8U32x8",
-    Self::Batch4I64x4 => "Batch4I64x4",
-    Self::Avx512F32 => "Avx512F32",
-    Self::ScalarFallback => "ScalarFallback",
-  } }
+  pub const fn as_str(self) -> &'static str {
+    const NAMES: [&str; 6] = [
+      "HorizontalI32x8", "HorizontalI64x4", "Batch8U32x8", "Batch4I64x4", "Avx512F32", "ScalarFallback",
+    ];
+    NAMES[self as usize]
+  }
 }
 impl std::fmt::Display for X86VectorMode {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
@@ -44,6 +50,12 @@ impl std::fmt::Display for X86VectorMode {
 #[derive(Clone, Debug)] pub struct BenchExec {
   pub exec: StandaloneExec, pub tile_blocks: usize, pub warmup_iters: usize, pub bench_iters: usize,
   pub total_blocks: u64, pub bytes_per_block: usize, pub l1_tile_bytes: usize, pub pf_bytes: usize }
+pub const PIPE_MAX_BLOCKS: usize = 1024;
+#[derive(Clone, Debug)] pub struct PipeExec {
+  pub isa: TargetIsa, pub kernel_syms: Vec<String>, pub batch_syms: Vec<String>,
+  pub entry_sym: String, pub entry_vaddr: u64, pub data_vaddr: u64, pub bss_bytes: usize,
+  pub max_blocks: usize, pub code_bytes: Vec<u8>, pub elf_bytes: Vec<u8>,
+  pub direct_insns: usize, pub zero_spills: bool }
 type Res<T> = Result<T, CompileError>;
 type ModuleCode = (Vec<u8>, Vec<ElfSymbol>, Vec<ElfReloc>, usize);
 type Lanes<const N: usize> = [NodeId; N];
@@ -67,33 +79,16 @@ fn bin_op(op: Op<NodeId>) -> Option<(u8, u8, u8, u32)> { match op {
   Op::BitOr(..) => Some((1, 0x09, 0xEB, 0xAA00_0000)),
   Op::BitXor(..) => Some((6, 0x31, 0xEF, 0xCA00_0000)),
   _ => None } }
-fn vex_load_enc(ty: ElemTy, w64: bool) -> Res<[u8; 6]> {
+fn vex_load_enc_l(ty: ElemTy, w64: bool, l: u8) -> Res<[u8; 6]> {
   let (sh, b) = (ty.scale_shift(), if matches!(ty, ElemTy::I32 | ElemTy::I16) { 0x20 } else { 0x30 });
   if sh == 3 && !w64 { return Err(berr("64b load in w32")) }
-  Ok(if sh == 3 || (sh == 2 && !w64) { [1, 1, 2, 0, 0, 0x6F] }
-    else { [2, 1, 1, 0, 0, b + if sh == 0 { 1 } else { sh + 2 } + u8::from(w64)] }) }
+  Ok(if sh == 3 || (sh == 2 && !w64) { [1, l, 2, 0, 0, 0x6F] }
+    else { [2, l, 1, 0, 0, b + if sh == 0 { 1 } else { sh + 2 } + u8::from(w64)] }) }
+fn vex_load_enc(ty: ElemTy, w64: bool) -> Res<[u8; 6]> { vex_load_enc_l(ty, w64, 1) }
 fn remat_try<T>(base: &Kernel, ns: &[u8], mut f: impl FnMut(&Kernel) -> Option<T>) -> Option<(Kernel, T)> {
   ns.iter().find_map(|&n| {
     let c = if n == 0 { base.clone() } else { remat_readonly_loads(base, n) };
     f(&c).map(|v| (c, v)) }) }
-/// @domain reg: 0..=15, idx: 0..=15, base: 0..=15
-pub const fn x86_rex_byte(w: bool, reg: u8, idx: u8, base: u8) -> u8 {
-  0x40 | (if w { 8 } else { 0 }) | (((reg >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1) | ((base >> 3) & 1)
-}
-/// @domain reg: 0..=15, rm: 0..=15
-pub const fn x86_rex_w(reg: u8, rm: u8) -> u8 { 0x48 | (((reg >> 3) & 1) << 2) | ((rm >> 3) & 1) }
-/// @domain reg: 0..=15, idx: 0..=15, base: 0..=15
-pub const fn x86_rex_sib(reg: u8, idx: u8, base: u8) -> u8 { x86_rex_byte(true, reg, idx, base) }
-/// @domain md: 0..=3, reg: 0..=15, rm: 0..=15
-pub const fn x86_modrm(md: u8, reg: u8, rm: u8) -> u8 { ((md & 3) << 6) | ((reg & 7) << 3) | (rm & 7) }
-/// @domain scale: 0..=3, idx: 0..=15, base: 0..=15
-pub const fn x86_sib(scale: u8, idx: u8, base: u8) -> u8 { ((scale & 3) << 6) | ((idx & 7) << 3) | (base & 7) }
-/// @domain r: 0..=1, b: 0..=1, map: 1..=3, w: 0..=1, vvvv: 0..=15, l: 0..=1, pp: 0..=3
-pub const fn x86_vex3_word(r: u8, b: u8, map: u8, w: u8, vvvv: u8, l: u8, pp: u8) -> u16 {
-  let b1 = ((!r & 1) << 7) | 0x40 | ((!b & 1) << 5) | (map & 0x1F);
-  let b2 = ((w & 1) << 7) | ((!vvvv & 15) << 3) | ((l & 1) << 2) | (pp & 3);
-  ((b2 as u16) << 8) | (b1 as u16)
-}
 /// @domain rd: 0..=31, rn: 0..=31, rm: 0..=31
 pub const fn arm64_rrr(op_hi: u32, rm: u8, mid: u32, rn: u8, rd: u8) -> u32 {
   op_hi | ((rm as u32 & 31) << 16) | mid | ((rn as u32 & 31) << 5) | (rd as u32 & 31)
@@ -102,11 +97,15 @@ pub const fn arm64_rrr(op_hi: u32, rm: u8, mid: u32, rn: u8, rd: u8) -> u32 {
 pub const fn arm64_imm12(op_hi: u32, imm12: u16, rn: u8, rd: u8) -> u32 {
   op_hi | ((imm12 as u32 & 0xFFF) << 10) | ((rn as u32 & 31) << 5) | (rd as u32 & 31)
 }
+fn mark_child_last_uses(op: Op<NodeId>, st: usize, last: &mut [usize]) {
+  let (kids, n) = op.children();
+  for &c in &kids[..n] { if let Some(l) = last.get_mut(c) { *l = (*l).max(st); } }
+}
 fn linear_scan(k: &Kernel, s: &ScheduleReport, pool: &[u8], hold: &[NodeId], ru: bool) -> Res<(Vec<Option<u8>>, u32)> {
   let mut last = vec![0usize; k.nodes.len()];
   for (st, &id) in s.order.iter().enumerate() {
-    let (kids, n) = k.nodes[id].children();
-    for &c in &kids[..n] { if let Some(l) = last.get_mut(c) { *l = (*l).max(st) } } }
+    if let Some(&node) = k.nodes.get(id) { mark_child_last_uses(node, st, &mut last); }
+  }
   if hold.is_empty() { for &(os, oi) in &s.output_order {
     if let Some(l) = k.outputs.get(oi).and_then(|o| last.get_mut(o.val)) { *l = (*l).max(os + usize::from(!ru)) }
   } } else { for &o in hold { if let Some(l) = last.get_mut(o) { *l = s.order.len().saturating_add(1) } } }
@@ -121,7 +120,7 @@ fn linear_scan(k: &Kernel, s: &ScheduleReport, pool: &[u8], hold: &[NodeId], ru:
     if !is_inl(nop(k, id)?) {
       let r = free.pop().ok_or(CompileError::RegisterSpill {
         peak_gprs: act.len() + 1, max_gprs: 0, peak_vecs: s.peak_vecs, max_vecs: 0 })?;
-      used |= 1u32 << r;
+      used |= 1u32 << (r & 31);
       if let Some(sl) = regs.get_mut(id) { *sl = Some(r) }
       if last.get(id).copied().unwrap_or(0) > st { act.push((id, r)) } else { free.push(r) } }
     if !ru { ret(&mut act, &mut free, st) }
@@ -132,22 +131,23 @@ pub fn allocate_registers(k: &Kernel, s: &ScheduleReport, isa: TargetIsa, b: Reg
   if (x86 && nb > 5) || (!x86 && nb > 7) { return Err(berr("kernel buffer count exceeds ABI args")) }
   let div = s.order.iter().any(|&id| matches!(k.nodes.get(id), Some(Op::Div(..) | Op::Rem(..))));
   let mut buf_reg: Vec<u8> = if x86 { X86_ARGS[..nb].to_vec() } else { (0..nb as u8).collect() };
-  if x86 && div && nb > 2 { buf_reg[2] = if nb < 5 { 9 } else { 15 } }
-  let cnt = X86_ARGS.get(nb).copied().unwrap_or(255);
-  let pool: Vec<u8> = if x86 { [10, 1, 2, 6, 7, 8, 9, 3, 5, 12, 13, 14, 15].into_iter()
-    .filter(|&r| !buf_reg.contains(&r) && r != cnt && (!div || r != 2)).collect()
+  if x86 && div && nb > 2 { buf_reg[2] = if nb < 5 { R9 } else { R15 } }
+  let cnt = if x86 && div && nb == 2 { R9 } else { X86_ARGS.get(nb).copied().unwrap_or(255) };
+  let pool: Vec<u8> = if x86 {
+    [R10, RCX, RDX, RSI, RDI, R8, R9, RBX, RBP, R12, R13, R14, R15].into_iter()
+      .filter(|&r| !buf_reg.contains(&r) && r != cnt && (!div || r != RDX)).collect()
   } else { vec![9, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25] };
   let (node_reg, used) = linear_scan(k, s, &pool, &[], x86).map_err(|e| match e {
     CompileError::RegisterSpill { peak_gprs: p, .. } => CompileError::RegisterSpill {
       peak_gprs: nb + p, max_gprs: b.max_gprs, peak_vecs: s.peak_vecs, max_vecs: b.max_vecs },
     o => o })?;
-  let cs: &[u8] = if x86 { &[3, 5, 12, 13, 14, 15] } else { &[19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] };
+  let cs: &[u8] = if x86 { &X86_CALLEE_SAVED } else { &[19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] };
   let callee_saved = cs.iter().copied().filter(|&r| (used & (1u32 << r)) != 0).collect();
   Ok(RegAlloc { node_reg, buf_reg, callee_saved, spills: 0 }) }
 #[derive(Default)] pub(crate) struct X86Emit {
   pub(crate) code: Vec<u8>, pub(crate) insns: usize, const_pool: Vec<i64>, const_patches: Vec<(usize, usize)> }
 impl X86Emit {
-  fn end(&mut self) {}
+  fn end(&mut self) { let _ = self.code.get(0); }
   fn raw(&mut self, b: &[u8]) -> &mut Self {
     self.code.extend_from_slice(b);
     self }
@@ -189,9 +189,16 @@ impl X86Emit {
   fn vr(&mut self, c: [u8; 5], d: u8, v: u8, r: u8, i: Option<u8>) -> &mut Self {
     let e = self.vh(c, d, v, r).emit(&[x86_modrm(3, d, r)]);
     if let Some(m) = i { e.raw(&[m]) } else { e } }
-  fn vop(&mut self, m: u8, o: u8, d: u8, v: u8, r: u8) -> &mut Self { self.vr([m, 0, 1, 1, o], d, v, r, None) }
-  fn vi(&mut self, m: u8, o: u8, d: u8, v: u8, r: u8, i: u8) -> &mut Self { self.vr([m, 0, 1, 1, o], d, v, r, Some(i)) }
-  fn vsh(&mut self, o: u8, su: u8, d: u8, s: u8, i: u8) -> &mut Self { self.vr([1, 0, 1, 1, o], su, d, s, Some(i)) }
+  fn vop_l(&mut self, l: u8, m: u8, o: u8, d: u8, v: u8, r: u8) -> &mut Self { self.vr([m, 0, l, 1, o], d, v, r, None) }
+  fn vi_l(&mut self, l: u8, m: u8, o: u8, d: u8, v: u8, r: u8, i: u8) -> &mut Self {
+    self.vr([m, 0, l, 1, o], d, v, r, Some(i))
+  }
+  fn vsh_l(&mut self, l: u8, o: u8, su: u8, d: u8, s: u8, i: u8) -> &mut Self {
+    self.vr([1, 0, l, 1, o], su, d, s, Some(i))
+  }
+  fn vop(&mut self, m: u8, o: u8, d: u8, v: u8, r: u8) -> &mut Self { self.vop_l(1, m, o, d, v, r) }
+  fn vi(&mut self, m: u8, o: u8, d: u8, v: u8, r: u8, i: u8) -> &mut Self { self.vi_l(1, m, o, d, v, r, i) }
+  fn vsh(&mut self, o: u8, su: u8, d: u8, s: u8, i: u8) -> &mut Self { self.vsh_l(1, o, su, d, s, i) }
   fn vmem(&mut self, e: [u8; 6], r: u8, b: u8, d: i32) -> &mut Self {
     self.vh([e[0], e[3], e[1], e[2], e[5]], r, e[4], b).md(r, b, d) }
   fn vmim(&mut self, e: [u8; 6], r: u8, b: u8, d: i32, i: u8) -> &mut Self { self.vmem(e, r, b, d).raw(&[i]) }
@@ -205,22 +212,33 @@ impl X86Emit {
   pub(crate) fn vex_vptest(&mut self, a: u8, b: u8) { self.vr([2, 0, 1, 1, 0x17], a, 0, b, None); }
   pub(crate) fn vex_shift_imm(&mut self, o: u8, su: u8, d: u8, s: u8, i: u8) { self.vsh(o, su, d, s, i); }
   pub(crate) fn vex_mem_op(&mut self, e: [u8; 6], r: u8, b: u8, d: i32) { self.vmem(e, r, b, d); }
-  fn vcmp(&mut self, w64: bool, k: CmpKind, d: u8, va: u8, vb: u8, one: impl FnOnce(&mut Self) -> Option<u8>) {
-    let (mp, eq, gt, so, sh) = if w64 { (2, 0x29, 0x37, 0x73, 63) } else { (1, 0x76, 0x66, 0x72, 31) };
+  fn store_eax32(&mut self, b: u8, disp: i32) {
+    if b >= 8 { self.code.push(x86_rex_byte(false, 0, 0, b)) }
+    self.raw(&[0x89]).md(0, b, disp); }
+  fn vcmp_raw_l(&mut self, l: u8, w: u8, k: CmpKind, d: u8, va: u8, vb: u8) -> &mut Self {
+    let (mp, eq, gt) = match w { 2 => (2, 0x29, 0x37), 0 => (1, 0x74, 0x64), _ => (1, 0x76, 0x66) };
     let fl = matches!(k, CmpKind::Lt | CmpKind::Ge | CmpKind::Ult | CmpKind::Uge);
     let (o, x, y) = if cmp_eq(k) { (eq, va, vb) } else if fl { (gt, vb, va) } else { (gt, va, vb) };
-    self.vop(mp, o, d, x, y).vsh(so, 2, d, d, sh);
-    if let Some(or) = one(self) { self.vop(1, 0xEF, d, d, or).end() } }
+    self.vop_l(l, mp, o, d, x, y) }
+  fn vcmp_l(&mut self, l: u8, w: u8, k: CmpKind, d: u8, va: u8, vb: u8, one: impl FnOnce(&mut Self) -> Option<u8>) {
+    self.vcmp_raw_l(l, w, k, d, va, vb);
+    if w == 0 {
+      if let Some(or) = one(self) { self.vop_l(l, 1, if cmp_inv(k) { 0xDF } else { 0xDB }, d, d, or).end() }
+    } else {
+      self.vsh_l(l, if w == 2 { 0x73 } else { 0x72 }, 2, d, d, if w == 2 { 63 } else { 31 });
+      if let Some(or) = one(self) { self.vop_l(l, 1, 0xEF, d, d, or).end() }
+    } }
+  fn vcmp(&mut self, w64: bool, k: CmpKind, d: u8, va: u8, vb: u8, one: impl FnOnce(&mut Self) -> Option<u8>) {
+    self.vcmp_l(1, if w64 { 2 } else { 1 }, k, d, va, vb, one) }
   pub(crate) fn jcc_placeholder(&mut self, cc: u8) -> usize { self.jph(&[0x0F, cc]) }
   fn jph(&mut self, op: &[u8]) -> usize {
     let p = self.code.len();
     self.ei32(op, 0);
     p }
   fn jcc(&mut self, c: u8, t: usize) -> &mut Self {
-    self.ei32(&[0x0F, c], ((t as isize) - ((self.code.len() + 6) as isize)) as i32) }
+    self.ei32(&[0x0F, c], x86_rel32_disp(self.code.len() + 6, t)) }
   fn patch(&mut self, p: usize, ol: usize) -> &mut Self {
-    let rel = ((self.code.len() as isize) - ((p + ol + 4) as isize)) as i32;
-    if let Some(s) = self.code.get_mut(p + ol..p + ol + 4) { s.copy_from_slice(&rel.to_le_bytes()) }
+    x86_patch_rel32(&mut self.code, p, ol);
     self }
   fn bcast(&mut self, d: u8, v: i64, opc: u8) {
     if v == 0 { return self.vop(1, 0xEF, d, d, d).end() }
@@ -235,12 +253,10 @@ impl X86Emit {
   pub(crate) fn vex_broadcast32_rip(&mut self, d: u8, v: u32) { self.bcast(d, i64::from(v), 0x58) }
   fn finalize_pool(&mut self) {
     if self.const_pool.is_empty() { return }
-    while self.code.len() % 8 != 0 { self.code.push(0x90) }
-    let base = self.code.len();
-    for &c in &self.const_pool { self.code.extend_from_slice(&c.to_le_bytes()) }
-    for &(off, i) in &self.const_patches {
-      let d = (base.saturating_add(i.saturating_mul(8)) as isize) - ((off + 4) as isize);
-      if let Some(s) = self.code.get_mut(off..off + 4) { s.copy_from_slice(&(d as i32).to_le_bytes()) } } }
+    let pool = &self.const_pool;
+    x86_finalize_rip_pool(&mut self.code, 8, &self.const_patches, |code| {
+      for &c in pool { code.extend_from_slice(&c.to_le_bytes()); }
+    }); }
   fn tge(&mut self, r: u8, l: i64) -> &mut Self {
     self.mi(11, l).seq(&[&[x86_rex_w(11, r), 0x39, x86_modrm(3, 11, r)], &[0x72, 2], &[0x0F, 0x0B]]) }
   fn vzu(&mut self) -> &mut Self { self.emit(&[0xC5, 0xF8, 0x77]) } }
@@ -287,11 +303,15 @@ fn match_same_op<const N: usize>(k: &Kernel, ids: Lanes<N>) -> Option<(Op<NodeId
     for c in 0..n { args[c][i] = kids[c] } }
   Some((o0, args)) }
 #[derive(Clone, Copy)]
-enum HOp { Load(u8, ElemTy, i8), Store(u8, Option<bool>, i8), Bin(u8, u8), Abs, Blend, Shift(u8, u8), Cmp(CmpKind), Sel }
+enum HOp {
+  Load(u8, ElemTy, i8), Broadcast32(u8, i8), Store(u8, Option<bool>, i8), StoreNarrow(u8, ElemTy, bool),
+  StoreBallot(u8, bool, u8), Bin(u8, u8), Abs, Blend, Shift(u8, u8), Cmp(CmpKind), CmpMask(CmpKind), Sel,
+  EqPrefixLen(u8, u8, u8, u8),
+}
 #[derive(Clone, Copy)] struct HStep(HOp, usize, [usize; 4]);
-struct HVecPlan { is_64: bool, consts: Vec<(u8, i64)>, steps: Vec<HStep> }
+struct HVecPlan { is_64: bool, is_128: bool, is_u8: bool, consts: Vec<(u8, i64)>, steps: Vec<HStep> }
 struct HCtx<'a, const N: usize> {
-  k: &'a Kernel, ds: &'a [Domain], nf: Vec<bool>, memo: Vec<(Lanes<N>, usize)>,
+  k: &'a Kernel, ds: &'a [Domain], nf: Vec<bool>, is_64: bool, is_u8: bool, memo: Vec<(Lanes<N>, usize)>,
   consts: Vec<(usize, i64)>, steps: Vec<HStep>, next_v: usize }
 impl<'a, const N: usize> HCtx<'a, N> {
   fn push(&mut self, op: HOp, s: &[usize]) -> usize {
@@ -318,7 +338,7 @@ impl<'a, const N: usize> HCtx<'a, N> {
     }
   }
   fn match_xor_blend(&mut self, la: Lanes<N>, lb: Lanes<N>) -> Option<usize> {
-    if N != 8 { return None; }
+    if self.is_64 || self.is_u8 { return None; }
     for (base, masked) in [(la, lb), (lb, la)] {
       let Some((Op::BitAnd(..), [aa, ab, _])) = match_same_op(self.k, masked) else { continue };
       for (xpair, mask) in [(aa, ab), (ab, aa)] {
@@ -333,18 +353,58 @@ impl<'a, const N: usize> HCtx<'a, N> {
   }
   fn match_vec(&mut self, ids: Lanes<N>) -> Option<usize> {
     if let Some(&(_, v)) = self.memo.iter().find(|&&(m, _)| m == ids) { return Some(v) }
-    if N == 8 && ids.iter().any(|&i| self.nf[i] && !all_d(self.ds, &[i], |d| d.fits_i32() || d.fits_u32())) {
+    if self.is_u8 {
+      if ids.iter().any(|&i| self.nf.get(i).copied().unwrap_or(false)
+        && !all_d(self.ds, &[i], |d| !d.is_empty() && d.lo >= 0 && d.hi <= 255)) { return None }
+    } else if !self.is_64 && ids.iter().any(|&i| self.nf.get(i).copied().unwrap_or(false)
+      && !all_d(self.ds, &[i], |d| d.fits_i32() || d.fits_u32())) {
       return None }
+    let (k, ds, is_64_w, is_u8_w) = (self.k, self.ds, self.is_64, self.is_u8);
+    let cmp_spec = |ck: CmpKind, la: &Lanes<N>, lb: &Lanes<N>| -> Option<(CmpKind, bool, Option<i64>)> {
+      let ad2 = |f: fn(Domain) -> bool| all_d(ds, la, f) && all_d(ds, lb, f);
+      let z_ok = all_d(ds, la, Domain::is_nonneg);
+      let all_c = |v: i64| lb.iter().all(|&i| clit(k, i) == Some(v));
+      let (ck, rhs0) = if (matches!(ck, CmpKind::Ult) || (matches!(ck, CmpKind::Lt) && z_ok)) && all_c(1)
+        || (matches!(ck, CmpKind::Ule) || (matches!(ck, CmpKind::Le) && z_ok)) && all_c(0) {
+        (CmpKind::Eq, true)
+      } else if is_u8_w && ((matches!(ck, CmpKind::Ugt) || (matches!(ck, CmpKind::Gt) && z_ok)) && all_c(0)
+        || (matches!(ck, CmpKind::Uge) || (matches!(ck, CmpKind::Ge) && z_ok)) && all_c(1)) {
+        (CmpKind::Ne, true)
+      } else { (ck, false) };
+      let bias = if is_64_w {
+        (!cmp_eq(ck) && ck.is_unsigned() && !ad2(Domain::is_nonneg)).then_some(i64::MIN)
+      } else if is_u8_w {
+        if !ad2(|d| !d.is_empty() && d.lo >= 0 && d.hi <= 255) { return None }
+        (!cmp_eq(ck) && !ad2(|d| !d.is_empty() && d.lo >= 0 && d.hi <= 127)).then_some(0x80)
+      } else {
+        let (ai, au) = (ad2(Domain::fits_i32), ad2(Domain::fits_u32));
+        if (!ai || ck.is_unsigned()) && !au { return None }
+        ((ck.is_unsigned() || !ai) && !cmp_eq(ck)).then_some(i64::from(i32::MIN))
+      };
+      Some((ck, rhs0, bias))
+    };
     let o0 = *self.k.nodes.get(ids[0])?;
     let r = match o0 {
       Op::Const(c) if ids[1..].iter().all(|&i| clit(self.k, i) == Some(c)) =>
-        self.get_c(if N == 4 { c } else { i64::from(c as i32) }),
-      Op::Load { mem, buf, lane }
-        if (lane == 0 || (N == 4 && lane == 4)) && self.k.nodes.get(mem) == Some(&Op::MemInit) => {
-        let (k, ty) = (self.k, self.k.bufs.get(buf as usize)?.elem_ty);
-        if (N == 4 && ty != ElemTy::I64) || (N == 8 && is_64(ty))
-          || !(1..N).all(|i| k.nodes.get(ids[i]) == Some(&Op::Load { mem, buf, lane: lane + i as u8 })) { return None }
-        self.push(HOp::Load(buf, ty, if lane == 4 { 32 } else { 0 }), &[]) }
+        self.get_c(if self.is_64 { c } else if self.is_u8 { i64::from(c as u8) } else { i64::from(c as i32) }),
+      Op::Load { mem, buf, lane } if self.k.nodes.get(mem) == Some(&Op::MemInit) => {
+        let ty = self.k.bufs.get(buf as usize)?.elem_ty;
+        if ty.is_float() { return None }
+        if !self.is_64 && !self.is_u8 && matches!(ty, ElemTy::I32 | ElemTy::U32)
+          && ids[1..].iter().all(|&x| k.nodes.get(x) == Some(&o0)) {
+          let dp = i8::try_from(i32::from(lane) * i32::from(ty.bytes())).ok()?;
+          self.push(HOp::Broadcast32(buf, dp), &[])
+        } else {
+          let ok_ty = if self.is_u8 { ty == ElemTy::U8 && lane == 0 }
+            else if self.is_64 {
+              matches!(ty, ElemTy::I64 | ElemTy::U64 | ElemTy::I32 | ElemTy::U32 | ElemTy::I16 | ElemTy::U16 | ElemTy::U8)
+                && (lane == 0 || lane == 4)
+            } else { !is_64(ty) && lane == 0 };
+          if !ok_ty || !(1..N).all(|i| k.nodes.get(ids[i]) == Some(&Op::Load { mem, buf, lane: lane + i as u8 })) {
+            return None
+          }
+          self.push(HOp::Load(buf, ty, if lane == 4 { (4 * ty.bytes()) as i8 } else { 0 }), &[])
+        } }
       Op::Add(..) | Op::Sub(..) | Op::BitAnd(..) | Op::BitOr(..) | Op::BitXor(..) | Op::Mul(..) => {
         let (_, [la, lb, _]) = match_same_op(self.k, ids)?;
         if matches!(o0, Op::BitXor(..)) {
@@ -353,35 +413,63 @@ impl<'a, const N: usize> HCtx<'a, N> {
             return Some(br);
           }
         }
-        if let Some((o, _)) = (N == 8 && matches!(o0, Op::BitAnd(..))).then(|| [(la, lb), (lb, la)].into_iter().find(
-          |(_, m)| m.iter().all(|&x| clit(self.k, x) == Some(0xFFFF_FFFF)))).flatten() { self.match_vec(o)? } else {
-          if N == 4 && matches!(o0, Op::Mul(..)) && !self.ad(&la, &lb, Domain::fits_u32) { return None }
+        if !self.is_u8 && matches!(o0, Op::Add(..)) {
+          for (base, cmp_ids) in [(la, lb), (lb, la)] {
+            if let Some((Op::Cmp(ck, ..), [ca, cb, _])) = match_same_op(self.k, cmp_ids) {
+              if let Some((ck2, rhs0, bias)) = cmp_spec(ck, &ca, &cb) {
+                if !cmp_inv(ck2) {
+                  let (vb_base, va) = (self.match_vec(base)?, self.match_vec(ca)?);
+                  let vb = if rhs0 { self.get_c(0) } else { self.match_vec(cb)? };
+                  let bi = if let Some(bv) = bias { self.get_c(bv) } else { NO };
+                  let vm = self.push(HOp::CmpMask(ck2), &[va, vb, bi]);
+                  let r = self.push(HOp::Bin(1, if self.is_64 { 0xFB } else { 0xFA }), &[vb_base, vm]);
+                  self.memo.push((ids, r));
+                  return Some(r);
+                }
+              }
+            }
+          }
+        }
+        if let Some((o, _)) = (!self.is_64 && matches!(o0, Op::BitAnd(..))).then(|| [(la, lb), (lb, la)].into_iter()
+          .find(|(_, m)| m.iter().all(|&x| {
+            let c = clit(k, x);
+            c == Some(0xFFFF_FFFF) || (is_u8_w && c == Some(0xFF))
+          }))).flatten() {
+          self.match_vec(o)?
+        } else {
+          if (self.is_u8 && matches!(o0, Op::Mul(..)))
+            || (self.is_64 && matches!(o0, Op::Mul(..)) && !self.ad(&la, &lb, Domain::fits_u32)) { return None }
           let (va, vb) = (self.match_vec(la)?, self.match_vec(lb)?);
-          let (mp, opc) = if matches!(o0, Op::Add(..)) { (1, if N == 4 { 0xD4 } else { 0xFE }) }
-            else if matches!(o0, Op::Sub(..)) { (1, if N == 4 { 0xFB } else { 0xFA }) }
-            else if matches!(o0, Op::BitAnd(..)) { (1, 0xDB) }
+          let (mp, opc) = if matches!(o0, Op::Add(..)) {
+              (1, if self.is_64 { 0xD4 } else if self.is_u8 { 0xFC } else { 0xFE })
+            } else if matches!(o0, Op::Sub(..)) {
+              (1, if self.is_64 { 0xFB } else if self.is_u8 { 0xF8 } else { 0xFA })
+            } else if matches!(o0, Op::BitAnd(..)) { (1, 0xDB) }
             else if matches!(o0, Op::BitOr(..)) { (1, 0xEB) }
             else if matches!(o0, Op::BitXor(..)) { (1, 0xEF) }
-            else if N == 4 { (1, 0xF4) } else { (2, 0x40) };
+            else if self.is_64 { (1, 0xF4) } else { (2, 0x40) };
           self.push(HOp::Bin(mp, opc), &[va, vb]) } }
-      Op::Shl(_, s) | Op::Shr(_, s) | Op::Ushr(_, s) if N == 4 || s < 32 || matches!(o0, Op::Shr(..)) => {
-        let ((_, [la, ..]), shr, ushr) = (match_same_op(self.k, ids)?, matches!(o0, Op::Shr(..)), matches!(o0, Op::Ushr(..)));
+      Op::Shl(_, s) | Op::Shr(_, s) | Op::Ushr(_, s) if self.is_64 || s < 32 || matches!(o0, Op::Shr(..)) => {
+        let ((_, [la, ..]), shr, ushr) =
+          (match_same_op(self.k, ids)?, matches!(o0, Op::Shr(..)), matches!(o0, Op::Ushr(..)));
         if s == 0 { self.match_vec(la)? }
+        else if self.is_u8 { return None }
         else if ushr {
-          if N == 8 && (s >= 32 || !all_d(self.ds, &la, Domain::fits_u32)) { return None }
+          if !self.is_64 && (s >= 32 || !all_d(self.ds, &la, Domain::fits_u32)) { return None }
           let va = self.match_vec(la)?;
           self.push(HOp::Shift(2, s), &[va])
         } else if shr {
-          if N == 8 && s == 32 {
+          if !self.is_64 && s == 32 {
             if let Some((Op::Shl(_, 32), [inner, ..])) = match_same_op(self.k, la) {
               let r = self.match_vec(inner)?;
               self.memo.push((ids, r));
               return Some(r);
             }
           }
-          let u = all_d(self.ds, &la, |d| d.is_nonneg() && (N == 4 || d.fits_u32()));
-          if !u && (N == 4 || !all_d(self.ds, &la, Domain::fits_i32)) { return None }
-          if N == 8 && s >= 32 {
+          let u = if self.is_64 { all_d(self.ds, &la, Domain::is_nonneg) }
+            else { all_d(self.ds, &la, |d| d.is_nonneg() && d.fits_u32()) };
+          if !u && (self.is_64 || !all_d(self.ds, &la, Domain::fits_i32)) { return None }
+          if !self.is_64 && s >= 32 {
             if u { self.get_c(0) } else {
               let va = self.match_vec(la)?;
               self.push(HOp::Shift(4, 31), &[va]) }
@@ -389,54 +477,66 @@ impl<'a, const N: usize> HCtx<'a, N> {
             let va = self.match_vec(la)?;
             self.push(HOp::Shift(if u { 2 } else { 4 }, s), &[va]) }
         } else {
-          if N == 8 && s >= 32 { return None }
+          if !self.is_64 && s >= 32 { return None }
           let va = self.match_vec(la)?;
           self.push(HOp::Shift(6, s), &[va]) } }
-      Op::Cmp(ck, ..) if N == 8 => {
+      Op::Cmp(ck, ..) => {
         let (_, [la, lb, _]) = match_same_op(self.k, ids)?;
-        let (ai, au) = (self.ad(&la, &lb, Domain::fits_i32), self.ad(&la, &lb, Domain::fits_u32));
-        if (!ai || ck.is_unsigned()) && !au { return None }
-        let (va, vb) = (self.match_vec(la)?, self.match_vec(lb)?);
-        let bi = if (ck.is_unsigned() || !ai) && !cmp_eq(ck) { self.get_c(i64::from(i32::MIN)) } else { NO };
-        let one = if cmp_inv(ck) { self.get_c(1) } else { NO };
-        self.push(HOp::Cmp(ck), &[va, vb, bi, one]) }
-      Op::Select { .. } if N == 8 => {
+        let (ck2, rhs0, bias) = cmp_spec(ck, &la, &lb)?;
+        let (va, vb) = (self.match_vec(la)?, if rhs0 { self.get_c(0) } else { self.match_vec(lb)? });
+        let bi = if let Some(bv) = bias { self.get_c(bv) } else { NO };
+        let one = if self.is_u8 || cmp_inv(ck2) { self.get_c(1) } else { NO };
+        self.push(HOp::Cmp(ck2), &[va, vb, bi, one]) }
+      Op::Select { .. } => {
         let (_, [lc, lt, lf]) = match_same_op(self.k, ids)?;
         if let Some((Op::Cmp(ck, ..), [ca, cb, _])) = match_same_op(self.k, lc) {
-          let mm = if lt == ca && lf == cb { Some((false, ca, cb)) }
-            else if lt == cb && lf == ca { Some((true, ca, cb)) } else { None };
-          if let Some((sw, a, b)) = mm {
-            let is_max = matches!((ck, sw), (CmpKind::Gt | CmpKind::Ge | CmpKind::Ugt | CmpKind::Uge, false)
-              | (CmpKind::Lt | CmpKind::Le | CmpKind::Ult | CmpKind::Ule, true));
-            let is_min = matches!((ck, sw), (CmpKind::Lt | CmpKind::Le | CmpKind::Ult | CmpKind::Ule, false)
-              | (CmpKind::Gt | CmpKind::Ge | CmpKind::Ugt | CmpKind::Uge, true));
-            if is_max || is_min {
-              let (ai, au) = (self.ad(&a, &b, Domain::fits_i32), self.ad(&a, &b, Domain::fits_u32));
-              let neg_of = |x: Lanes<N>, y: Lanes<N>| -> bool {
-                match_same_op(self.k, y).is_some_and(|(op, [za, xb, _])| matches!(op, Op::Sub(..))
-                  && xb == x && za.iter().all(|&z| clit(self.k, z) == Some(0)))
-              };
-              if is_max && !ck.is_unsigned() && ai {
-                let abs_src = if neg_of(a, b) { Some(a) } else if neg_of(b, a) { Some(b) } else { None };
-                if let Some(src) = abs_src.filter(|s| all_d(self.ds, s, |d| !d.is_empty() && d.lo > i32::MIN as i64 && d.hi <= i32::MAX as i64)) {
-                  let vs = self.match_vec(src)?;
-                  let r = self.push(HOp::Abs, &[vs]);
+          if !self.is_64 && !self.is_u8 {
+            let mm = if lt == ca && lf == cb { Some((false, ca, cb)) }
+              else if lt == cb && lf == ca { Some((true, ca, cb)) } else { None };
+            if let Some((sw, a, b)) = mm {
+              let is_max = matches!((ck, sw), (CmpKind::Gt | CmpKind::Ge | CmpKind::Ugt | CmpKind::Uge, false)
+                | (CmpKind::Lt | CmpKind::Le | CmpKind::Ult | CmpKind::Ule, true));
+              let is_min = matches!((ck, sw), (CmpKind::Lt | CmpKind::Le | CmpKind::Ult | CmpKind::Ule, false)
+                | (CmpKind::Gt | CmpKind::Ge | CmpKind::Ugt | CmpKind::Uge, true));
+              if is_max || is_min {
+                let (ai, au) = (self.ad(&a, &b, Domain::fits_i32), self.ad(&a, &b, Domain::fits_u32));
+                let neg_of = |x: Lanes<N>, y: Lanes<N>| -> bool {
+                  match_same_op(self.k, y).is_some_and(|(op, [za, xb, _])| matches!(op, Op::Sub(..))
+                    && xb == x && za.iter().all(|&z| clit(self.k, z) == Some(0)))
+                };
+                if is_max && !ck.is_unsigned() && ai {
+                  let abs_src = if neg_of(a, b) { Some(a) } else if neg_of(b, a) { Some(b) } else { None };
+                  if let Some(src) = abs_src.filter(|s| all_d(self.ds, s,
+                    |d| !d.is_empty() && d.lo > i32::MIN as i64 && d.hi <= i32::MAX as i64)) {
+                    let vs = self.match_vec(src)?;
+                    let r = self.push(HOp::Abs, &[vs]);
+                    self.memo.push((ids, r));
+                    return Some(r);
+                  }
+                }
+                if !ck.is_unsigned() && ai {
+                  let (va, vb) = (self.match_vec(a)?, self.match_vec(b)?);
+                  let r = self.push(HOp::Bin(2, if is_max { 0x3D } else { 0x39 }), &[va, vb]);
+                  self.memo.push((ids, r));
+                  return Some(r);
+                } else if (ck.is_unsigned() || !ai) && au {
+                  let (va, vb) = (self.match_vec(a)?, self.match_vec(b)?);
+                  let r = self.push(HOp::Bin(2, if is_max { 0x3F } else { 0x3B }), &[va, vb]);
                   self.memo.push((ids, r));
                   return Some(r);
                 }
               }
-              if !ck.is_unsigned() && ai {
-                let (va, vb) = (self.match_vec(a)?, self.match_vec(b)?);
-                let r = self.push(HOp::Bin(2, if is_max { 0x3D } else { 0x39 }), &[va, vb]);
-                self.memo.push((ids, r));
-                return Some(r);
-              } else if (ck.is_unsigned() || !ai) && au {
-                let (va, vb) = (self.match_vec(a)?, self.match_vec(b)?);
-                let r = self.push(HOp::Bin(2, if is_max { 0x3F } else { 0x3B }), &[va, vb]);
-                self.memo.push((ids, r));
-                return Some(r);
-              }
             }
+          }
+          if let Some((ck2, rhs0, bias)) = cmp_spec(ck, &ca, &cb) {
+            let (va, vb) = (self.match_vec(ca)?, if rhs0 { self.get_c(0) } else { self.match_vec(cb)? });
+            let bi = if let Some(bv) = bias { self.get_c(bv) } else { NO };
+            let vm = self.push(HOp::CmpMask(ck2), &[va, vb, bi]);
+            let (vt, vf) = (self.match_vec(lt)?, self.match_vec(lf)?);
+            let r = if cmp_inv(ck2) { self.push(HOp::Blend, &[vt, vf, vm]) }
+              else { self.push(HOp::Blend, &[vf, vt, vm]) };
+            self.memo.push((ids, r));
+            return Some(r);
           }
         }
         let (vc, vt, vf, z) = (self.match_vec(lc)?, self.match_vec(lt)?, self.match_vec(lf)?, self.get_c(0));
@@ -444,27 +544,208 @@ impl<'a, const N: usize> HCtx<'a, N> {
       _ => return None };
     self.memo.push((ids, r));
     Some(r) }
-  fn finalize(self, is_64: bool, mv: usize) -> Option<HVecPlan> {
-    let (lim, nc) = (mv.min(if is_64 { 16 } else { 14 }), self.consts.len());
+  fn finalize(self, is_128: bool, mv: usize) -> Option<HVecPlan> {
+    let uses_sc = self.steps.iter().any(|s| matches!(s.0,
+      HOp::Store(_, Some(_), _) | HOp::StoreNarrow(..) | HOp::Sel)
+      || (matches!(s.0, HOp::Cmp(_) | HOp::CmpMask(_)) && s.2[2] != NO));
+    let (lim, nc) = (mv.min(if self.is_64 && !uses_sc { 16 } else { 14 }), self.consts.len());
     if nc >= lim { return None }
     let (mut ph, mut last) = (vec![255u8; self.next_v], vec![0usize; self.next_v]);
-    for (i, &(v, _)) in self.consts.iter().enumerate() { ph[v] = i as u8 }
+    for (i, &(v, _)) in self.consts.iter().enumerate() {
+      if let Some(sl) = ph.get_mut(v) { *sl = i as u8 }
+    }
     let consts = self.consts.iter().enumerate().map(|(i, &(_, c))| (i as u8, c)).collect();
-    for (i, st) in self.steps.iter().enumerate() { for s in st.2 { if s != NO { last[s] = last[s].max(i) } } }
+    for (i, st) in self.steps.iter().enumerate() {
+      for s in st.2 {
+        if s != NO { if let Some(sl) = last.get_mut(s) { *sl = (*sl).max(i) } }
+      }
+    }
     let (mut free, mut steps) = ((nc as u8..lim as u8).rev().collect::<Vec<_>>(), Vec::with_capacity(self.steps.len()));
     for (i, &st) in self.steps.iter().enumerate() {
       for (j, s) in st.2.into_iter().enumerate() {
-        if s != NO && ph[s] >= nc as u8 && last[s] == i && st.2.iter().take(j).all(|&x| x != s) { free.push(ph[s]) } }
+        if s != NO {
+          let ps = *ph.get(s)?;
+          if ps >= nc as u8 && last.get(s).copied() == Some(i) && st.2.iter().take(j).all(|&x| x != s) {
+            free.push(ps);
+          }
+        }
+      }
       if st.1 != NO {
         let pr = free.pop()?;
-        ph[st.1] = pr;
-        if last[st.1] <= i { free.push(pr) } }
-      let r = |v: usize| if v == NO { NO } else { usize::from(ph[v]) };
-      steps.push(HStep(st.0, r(st.1), st.2.map(r))); }
-    Some(HVecPlan { is_64, consts, steps }) } }
+        *ph.get_mut(st.1)? = pr;
+        if last.get(st.1).copied().unwrap_or(0) <= i { free.push(pr) }
+      }
+      let mut mapped = [NO; 4];
+      for (mi, &sv) in st.2.iter().enumerate() {
+        if sv != NO {
+          let pv = usize::from(*ph.get(sv)?);
+          if let Some(ms) = mapped.get_mut(mi) { *ms = pv; }
+        }
+      }
+      let mdst = if st.1 == NO { NO } else { usize::from(*ph.get(st.1)?) };
+      steps.push(HStep(st.0, mdst, mapped));
+    }
+    Some(HVecPlan { is_64: self.is_64, is_128, is_u8: self.is_u8, consts, steps }) } }
+fn strip_mask(k: &Kernel, mut id: NodeId, masks: &[i64]) -> NodeId {
+  for _ in 0..4 {
+    let Some(Op::BitAnd(a, b)) = k.nodes.get(id).copied() else { break };
+    if clit(k, b).is_some_and(|c| masks.contains(&c)) { id = a }
+    else if clit(k, a).is_some_and(|c| masks.contains(&c)) { id = b }
+    else { break }
+  }
+  id }
+fn pow2_bit(c: i64, limit: usize) -> Option<usize> {
+  let u = u64::try_from(c).ok()?;
+  (u.is_power_of_two() && (u.trailing_zeros() as usize) < limit).then_some(u.trailing_zeros() as usize) }
+fn collect_bit_terms<const N: usize>(k: &Kernel, root: NodeId) -> Option<[NodeId; N]> {
+  let (mut slots, mut stack) = ([NO; N], vec![root]);
+  while let Some(raw) = stack.pop() {
+    let id = strip_mask(k, raw, &[0xFFFF_FFFF]);
+    let (bit, val) = match *k.nodes.get(id)? {
+      Op::Const(0) => continue,
+      Op::BitOr(a, b) | Op::Add(a, b) => { stack.push(a); stack.push(b); continue }
+      Op::Shl(c, s) if usize::from(s) < N => (usize::from(s), c),
+      Op::Mul(a, b) => if let Some(bt) = clit(k, b).and_then(|v| pow2_bit(v, N)) { (bt, a) }
+        else if let Some(bt) = clit(k, a).and_then(|v| pow2_bit(v, N)) { (bt, b) } else { return None },
+      Op::Select { cond, t_val, f_val } if clit(k, f_val) == Some(0) =>
+        (clit(k, t_val).and_then(|v| pow2_bit(v, N))?, cond),
+      Op::Cmp(..) => (0, id),
+      _ => return None,
+    };
+    if slots[bit] != NO { return None }
+    slots[bit] = strip_mask(k, val, &[0xFFFF_FFFF, 1]);
+  }
+  (!slots.contains(&NO)).then_some(slots) }
+pub(crate) fn compute_nf(k: &Kernel, s: &ScheduleReport, seeds: impl IntoIterator<Item = NodeId>) -> Vec<bool> {
+  let mut nf = vec![false; k.nodes.len()];
+  for v in seeds { if let Some(sl) = nf.get_mut(v) { *sl = true } }
+  for &id in s.order.iter().rev() {
+    let Some(&op) = k.nodes.get(id) else { continue };
+    let cur = nf.get(id).copied().unwrap_or(false);
+    match op {
+      Op::Cmp(_, a, b) => {
+        if let Some(sa) = nf.get_mut(a) { *sa = true }
+        if let Some(sb) = nf.get_mut(b) { *sb = true }
+      }
+      Op::Shr(a, sh) | Op::Ushr(a, sh) if sh > 0 => { if let Some(sa) = nf.get_mut(a) { *sa = true } }
+      Op::Shr(a, 0) | Op::Ushr(a, 0) | Op::Shl(a, 0) => { if let Some(sa) = nf.get_mut(a) { *sa |= cur } }
+      Op::Select { cond, t_val, f_val } => {
+        if let Some(sc) = nf.get_mut(cond) { *sc = true }
+        if let Some(st) = nf.get_mut(t_val) { *st |= cur }
+        if let Some(sf) = nf.get_mut(f_val) { *sf |= cur }
+      }
+      _ => {}
+    }
+  }
+  nf }
+fn try_plan_eq_prefix<const N: usize>(k: &Kernel, out_buf: u8, root: NodeId) -> Option<HVecPlan> {
+  let Op::Tzcnt(diff) = *k.nodes.get(strip_mask(k, root, &[0xFFFF_FFFF]))? else { return None };
+  let sent: i64 = match N { 16 => SENT16, 32 => SENT32, _ => 1i64 << N };
+  let (inv, has_sent) = match *k.nodes.get(diff)? {
+    Op::BitOr(a, b) | Op::Add(a, b) if clit(k, b) == Some(sent) => (a, true),
+    Op::BitOr(a, b) | Op::Add(a, b) if clit(k, a) == Some(sent) => (b, true),
+    _ if N == 16 => (diff, false),
+    _ => return None,
+  };
+  let inv = strip_mask(k, inv, &[0xFFFF_FFFF]);
+  let inv_ok = |c: Option<i64>| matches!(c, Some(-1 | 0xFFFF_FFFF)) || (has_sent && N == 16 && c == Some(0xFFFF));
+  let (mask_root, want_ck) = match *k.nodes.get(inv)? {
+    Op::BitXor(a, b) if inv_ok(clit(k, b)) => (a, CmpKind::Eq),
+    Op::BitXor(a, b) if inv_ok(clit(k, a)) => (b, CmpKind::Eq),
+    Op::Sub(a, b) if inv_ok(clit(k, a)) && clit(k, a) != Some(-1) => (b, CmpKind::Eq),
+    _ if has_sent => (inv, CmpKind::Ne),
+    _ => return None,
+  };
+  let terms = collect_bit_terms::<N>(k, mask_root)?;
+  let (mut ba, mut bb) = (u8::MAX, u8::MAX);
+  for (lane, &tid) in terms.iter().enumerate() {
+    let Op::Cmp(ck, x, y) = *k.nodes.get(tid)? else { return None };
+    if ck != want_ck { return None }
+    let (Op::Load { mem: mx, buf: bx, lane: lx }, Op::Load { mem: my, buf: by, lane: ly }) =
+      (*k.nodes.get(x)?, *k.nodes.get(y)?) else { return None };
+    if k.nodes.get(mx) != Some(&Op::MemInit) || k.nodes.get(my) != Some(&Op::MemInit)
+      || usize::from(lx) != lane || usize::from(ly) != lane { return None }
+    if lane == 0 { (ba, bb) = (bx, by) }
+    else if (bx, by) != (ba, bb) && (bx, by) != (bb, ba) { return None }
+  }
+  for b in [ba, bb] {
+    let d = k.bufs.get(b as usize)?;
+    if d.access != BufAccess::ReadOnly || d.elem_ty != ElemTy::U8 || usize::from(d.lanes) != N {
+      return None }
+  }
+  Some(HVecPlan { is_64: false, is_128: N == 16, is_u8: false, consts: vec![],
+    steps: vec![HStep(HOp::EqPrefixLen(ba, bb, out_buf, N as u8), NO, [NO; 4])] }) }
+fn try_plan_ballot<const N: usize>(
+  k: &Kernel, s: &ScheduleReport, ds: &[Domain], mv: usize, out_buf: u8, root: NodeId,
+) -> Option<HVecPlan> {
+  if k.bufs.iter().any(|b| matches!(b.access, BufAccess::LookupTable(_))
+    || !(usize::from(b.lanes) == 1 || usize::from(b.lanes) == N)) { return None }
+  let lm = if N == 4 { 0x0F } else { 0xFF };
+  let conds = collect_bit_terms::<N>(k, strip_mask(k, root, &[0xFFFF_FFFF, lm]))?;
+  let (Op::Cmp(ck, ..), [la, lb, _]) = match_same_op(k, conds)? else { return None };
+  let (ai, au) = (all_d(ds, &la, Domain::fits_i32) && all_d(ds, &lb, Domain::fits_i32),
+    all_d(ds, &la, Domain::fits_u32) && all_d(ds, &lb, Domain::fits_u32));
+  if (!ai || ck.is_unsigned()) && !au { return None }
+  let nf = compute_nf(k, s, la.into_iter().chain(lb));
+  let mut c = HCtx::<N> {
+    k, ds, nf, is_64: false, is_u8: false, memo: vec![], consts: vec![], steps: vec![], next_v: 0,
+  };
+  let (va, vb) = (c.match_vec(la)?, c.match_vec(lb)?);
+  let bi = if (ck.is_unsigned() || !ai) && !cmp_eq(ck) { c.get_c(i64::from(i32::MIN)) } else { NO };
+  let vm = c.push(HOp::CmpMask(ck), &[va, vb, bi]);
+  c.st(HOp::StoreBallot(out_buf, cmp_inv(ck), N as u8), vm);
+  c.finalize(N == 4, mv) }
+fn try_plan_hvec_32<const N: usize>(
+  k: &Kernel, s: &ScheduleReport, ds: &[Domain], mv: usize, allow_i64: bool,
+) -> Option<HVecPlan> {
+  if k.bufs.iter().any(|b| matches!(b.access, BufAccess::LookupTable(_)) || usize::from(b.lanes) != N) {
+    return None }
+  let mut og: Vec<(u8, ElemTy, [NodeId; N])> = k.bufs.iter()
+    .filter(|b| b.access == BufAccess::MutNoAlias).map(|b| (b.id, b.elem_ty, [NO; N])).collect();
+  for o in &k.outputs {
+    let g = og.iter_mut().find(|g| g.0 == o.buf)?;
+    if usize::from(o.lane) >= N || g.2[usize::from(o.lane)] != NO { return None }
+    g.2[usize::from(o.lane)] = o.val; }
+  if og.is_empty() || og.iter().any(|g| g.2.contains(&NO)
+    || !(matches!(g.1, ElemTy::I32 | ElemTy::U32)
+      || (allow_i64 && (is_64(g.1) || matches!(g.1, ElemTy::U16 | ElemTy::I16 | ElemTy::U8))))) { return None }
+  let nf = compute_nf(k, s, og.iter().filter(|g| is_64(g.1)).flat_map(|g| g.2));
+  let mut c = HCtx::<N> {
+    k, ds, nf, is_64: false, is_u8: false, memo: vec![], consts: vec![], steps: vec![], next_v: 0,
+  };
+  let outs: Vec<_> = og.iter().map(|&(b, t, l)| c.match_vec(l).map(|v| (b, t, l, v))).collect::<Option<_>>()?;
+  for (buf, ty, lanes, vr) in outs {
+    if is_64(ty) {
+      let (si, ui) = (all_d(ds, &lanes, Domain::fits_i32), all_d(ds, &lanes, Domain::fits_u32));
+      if !si && !ui { return None }
+      c.st(HOp::Store(buf, Some(si), 0), vr);
+    } else if matches!(ty, ElemTy::U16 | ElemTy::I16 | ElemTy::U8) {
+      let ex = if ty == ElemTy::U8 { all_d(ds, &lanes, |d| !d.is_empty() && d.lo >= 0 && d.hi <= 255) }
+        else { all_d(ds, &lanes, |d| !d.is_empty() && d.lo >= 0 && d.hi <= 65535) };
+      c.steps.push(HStep(HOp::StoreNarrow(buf, ty, ex), NO, [vr, NO, NO, NO]));
+    } else {
+      c.st(HOp::Store(buf, None, 0), vr);
+    }
+  }
+  c.finalize(N == 4, mv) }
 fn try_plan_hvec(k: &Kernel, s: &ScheduleReport, ds: &[Domain], mv: usize) -> Option<HVecPlan> {
   if k.outputs.is_empty() || s.order.iter().any(|&i| matches!(k.nodes.get(i), Some(Op::Store { .. }))
     || matches!(k.nodes.get(i), Some(&Op::Load { mem, .. }) if k.nodes.get(mem) != Some(&Op::MemInit))) { return None }
+  let has_ctrl = s.order.iter().any(|&i| matches!(k.nodes.get(i),
+    Some(Op::LoadLut { .. } | Op::BoundsCheck { .. } | Op::Div(..) | Op::Rem(..))));
+  if !has_ctrl && k.outputs.len() == 1 && k.bufs.iter().filter(|b| b.access == BufAccess::MutNoAlias).count() == 1 {
+    let o = k.outputs[0];
+    if let Some(ob) = k.bufs.get(o.buf as usize).filter(|b| b.access == BufAccess::MutNoAlias && b.lanes == 1
+      && o.lane == 0 && matches!(b.elem_ty, ElemTy::U32 | ElemTy::I32)) {
+      if let Some(p) = try_plan_eq_prefix::<16>(k, ob.id, o.val) { return Some(p) }
+      if let Some(p) = try_plan_eq_prefix::<AVX2_U8_LANES>(k, ob.id, o.val) { return Some(p) }
+      if let Some(p) = try_plan_ballot::<4>(k, s, ds, mv, ob.id, o.val) { return Some(p) }
+      if let Some(p) = try_plan_ballot::<LANES>(k, s, ds, mv, ob.id, o.val) { return Some(p) }
+    }
+  }
+  if !has_ctrl {
+    if let Some(p) = try_plan_hvec_32::<4>(k, s, ds, mv, false) { return Some(p) }
+  }
   let mut og: Vec<(u8, ElemTy, [NodeId; LANES])> = k.bufs.iter()
     .filter(|b| b.access == BufAccess::MutNoAlias).map(|b| (b.id, b.elem_ty, [NO; LANES])).collect();
   for o in &k.outputs {
@@ -472,63 +753,118 @@ fn try_plan_hvec(k: &Kernel, s: &ScheduleReport, ds: &[Domain], mv: usize) -> Op
     if usize::from(o.lane) >= LANES || g.2[usize::from(o.lane)] != NO { return None }
     g.2[usize::from(o.lane)] = o.val; }
   if og.is_empty() || og.iter().any(|g| g.2.contains(&NO)) { return None }
-  if og.len() == 1 && k.bufs.iter().all(|b| b.elem_ty == ElemTy::I64
-    && (matches!(b.access, BufAccess::LookupTable(_)) || usize::from(b.lanes) == LANES)) {
-    let ((ob, _, l), ro) = (og[0], k.nodes.iter().any(|&op| matches!(op, Op::Load { buf, .. } if buf == og[0].0)));
-    let mut c = HCtx::<4> { k, ds, nf: vec![], memo: vec![], consts: vec![], steps: vec![], next_v: 0 };
+  if !has_ctrl && k.bufs.iter().all(|b| !matches!(b.access, BufAccess::LookupTable(_))
+    && b.elem_ty == ElemTy::U8 && usize::from(b.lanes) == LANES) {
+    let nf = compute_nf(k, s, std::iter::empty());
+    let mut c = HCtx::<LANES> {
+      k, ds, nf, is_64: false, is_u8: true, memo: vec![], consts: vec![], steps: vec![], next_v: 0,
+    };
+    if let Some(outs) = og.iter().map(|&(b, _, l)| c.match_vec(l).map(|v| (b, v))).collect::<Option<Vec<_>>>() {
+      for (buf, vr) in outs { c.st(HOp::Store(buf, None, 0), vr); }
+      if let Some(p) = c.finalize(false, mv) { return Some(p) }
+    }
+  }
+  if og.len() == 1 && k.bufs.iter().all(|b| !b.elem_ty.is_float()
+    && (matches!(b.access, BufAccess::LookupTable(_)) || usize::from(b.lanes) == LANES))
+    && (k.bufs.iter().all(|b| is_64(b.elem_ty))
+      || k.bufs.iter().any(|b| b.access == BufAccess::ReadOnly && is_64(b.elem_ty))) {
+    let ((ob, ot, l), ro) = (og[0], k.nodes.iter().any(|&op| matches!(op, Op::Load { buf, .. } if buf == og[0].0)));
+    let mut c = HCtx::<4> {
+      k, ds, nf: vec![], is_64: true, is_u8: false, memo: vec![], consts: vec![], steps: vec![], next_v: 0,
+    };
     if let Some(lo) = c.match_vec([l[0], l[1], l[2], l[3]]) {
-      if !ro { c.st(HOp::Store(ob, None, 0), lo) }
+      if is_64(ot) && !ro { c.st(HOp::Store(ob, None, 0), lo) }
       if let Some(hi) = c.match_vec([l[4], l[5], l[6], l[7]]) {
-        if ro { c.st(HOp::Store(ob, None, 0), lo) }
-        c.st(HOp::Store(ob, None, 32), hi);
-        if let Some(p) = c.finalize(true, mv) { return Some(p) } } } }
-  if k.bufs.iter().any(|b| matches!(b.access, BufAccess::LookupTable(_)) || usize::from(b.lanes) != LANES)
-    || og.iter().any(|g| !matches!(g.1, ElemTy::I32 | ElemTy::U32 | ElemTy::I64))
-    || s.order.iter().any(|&i| matches!(k.nodes.get(i),
-      Some(Op::LoadLut { .. } | Op::BoundsCheck { .. } | Op::Div(..) | Op::Rem(..)))) { return None }
-  let mut nf = vec![false; k.nodes.len()];
-  for g in &og { if g.1 == ElemTy::I64 { for &v in &g.2 { nf[v] = true } } }
-  for &id in s.order.iter().rev() { match k.nodes[id] {
-    Op::Cmp(_, a, b) => for x in [a, b] { nf[x] = true },
-    Op::Shr(a, sh) | Op::Ushr(a, sh) if sh > 0 => nf[a] = true,
-    Op::Shr(a, 0) | Op::Ushr(a, 0) | Op::Shl(a, 0) => nf[a] |= nf[id],
-    Op::Select { cond, t_val, f_val } => for (x, v) in [(cond, true), (t_val, nf[id]), (f_val, nf[id])] { nf[x] |= v },
-    _ => {} } }
-  let mut c = HCtx::<8> { k, ds, nf, memo: vec![], consts: vec![], steps: vec![], next_v: 0 };
-  let outs: Vec<_> = og.iter().map(|&(b, t, l)| c.match_vec(l).map(|v| (b, t, l, v))).collect::<Option<_>>()?;
-  for (buf, ty, lanes, vr) in outs {
-    let sg = if ty == ElemTy::I64 {
-      let (si, ui) = (all_d(ds, &lanes, Domain::fits_i32), all_d(ds, &lanes, Domain::fits_u32));
-      if !si && !ui { return None }
-      Some(si)
-    } else { None };
-    c.st(HOp::Store(buf, sg, 0), vr); }
-  c.finalize(false, mv) }
-fn emit_hvec_consts(e: &mut X86Emit, p: &HVecPlan) {
-  let (w, o) = if p.is_64 { (1, 0x59) } else { (0, 0x58) };
+        if is_64(ot) {
+          if ro { c.st(HOp::Store(ob, None, 0), lo) }
+          c.st(HOp::Store(ob, None, 32), hi);
+        } else {
+          let ex = if ot == ElemTy::U8 { all_d(ds, &l, |d| !d.is_empty() && d.lo >= 0 && d.hi <= 255) }
+            else if matches!(ot, ElemTy::U16 | ElemTy::I16) {
+              all_d(ds, &l, |d| !d.is_empty() && d.lo >= 0 && d.hi <= 65535)
+            } else { true };
+          c.steps.push(HStep(HOp::StoreNarrow(ob, ot, ex), NO, [lo, hi, NO, NO]));
+        }
+        if let Some(p) = c.finalize(false, mv) { return Some(p) } } } }
+  if has_ctrl { return None }
+  try_plan_hvec_32::<LANES>(k, s, ds, mv, true) }
+fn emit_hvec_consts(e: &mut X86Emit, p: &HVecPlan, l: u8) {
+  let (w, o) = (u8::from(p.is_64), if p.is_64 { 0x59 } else if p.is_u8 { 0x78 } else { 0x58 });
   for &(r, v) in &p.consts {
-    if v == 0 { e.vop(1, 0xEF, r, r, r).end() } else { e.mi(0, if p.is_64 { v } else { i64::from(v as i32) })
-      .vr([1, w, 0, 1, 0x6E], r, 0, 0, None).vop(2, o, r, 0, r).end() } } }
-fn emit_hvec_body(e: &mut X86Emit, k: &Kernel, p: &HVecPlan, ra: &RegAlloc, blk: i32) -> Res<()> {
-  let (sh, bo) = (if p.is_64 { 0x73 } else { 0x72 }, |b| Ok(blk * (bdecl(k, b)?.block_bytes() as i32)));
-  for &HStep(op, dst, s) in &p.steps {
-    let (d, a, b) = (dst as u8, s[0] as u8, s[1] as u8);
+    let iv = if p.is_64 { v } else if p.is_u8 { i64::from(v as u8) } else { i64::from(v as i32) };
+    if v == 0 { e.vop_l(l, 1, 0xEF, r, r, r).end() }
+    else { e.mi(0, iv).vr([1, w, 0, 1, 0x6E], r, 0, 0, None).vop_l(l, 2, o, r, 0, r).end() } } }
+fn emit_hvec_body(e: &mut X86Emit, k: &Kernel, p: &HVecPlan, ra: &RegAlloc, blk: i32, l: u8) -> Res<()> {
+  let (sh, bo) = (
+    if p.is_64 { 0x73 } else { 0x72 },
+    |b| Ok(blk * (bdecl(k, b)?.block_bytes() as i32)),
+  );
+  for &HStep(op, dst, [s0, s1, s2, s3]) in &p.steps {
+    let (d, a, b) = (dst as u8, s0 as u8, s1 as u8);
     match op {
-      HOp::Load(bf, ty, dp) => e.vmem(vex_load_enc(ty, p.is_64)?, d, breg(ra, bf)?, bo(bf)? + i32::from(dp)).end(),
-      HOp::Store(bf, None, dp) => e.vmem([1, 1, 2, 0, 0, 0x7F], a, breg(ra, bf)?, bo(bf)? + i32::from(dp)).end(),
+      HOp::Load(bf, ty, dp) => {
+        let enc = if p.is_u8 { if l == 0 { [1, 0, 2, 0, 0, 0x7E] } else { [1, 1, 2, 0, 0, 0x6F] } }
+          else { vex_load_enc_l(ty, p.is_64, l)? };
+        e.vmem(enc, d, breg(ra, bf)?, bo(bf)? + i32::from(dp)).end(); }
+      HOp::Broadcast32(bf, dp) => e.vmem([2, l, 1, 0, 0, 0x58], d, breg(ra, bf)?, bo(bf)? + i32::from(dp)).end(),
+      HOp::Store(bf, None, dp) => {
+        let enc = if p.is_u8 { if l == 0 { [1, 0, 1, 0, 0, 0xD6] } else { [1, 1, 2, 0, 0, 0x7F] } }
+          else { [1, l, 2, 0, 0, 0x7F] };
+        e.vmem(enc, a, breg(ra, bf)?, bo(bf)? + i32::from(dp)).end(); }
       HOp::Store(bf, Some(sg), _) => {
         let (br, off, ext) = (breg(ra, bf)?, bo(bf)?, if sg { 0x25 } else { 0x35 });
         e.vop(2, ext, 15, 0, a).vmem([1, 1, 2, 0, 0, 0x7F], 15, br, off)
           .vi(3, 0x39, a, 0, 14, 1).vop(2, ext, 15, 0, 14).vmem([1, 1, 2, 0, 0, 0x7F], 15, br, off + 32).end() }
-      HOp::Bin(mp, opc) => e.vop(mp, opc, d, a, b).end(),
-      HOp::Abs => e.vop(2, 0x1E, d, 0, a).end(),
-      HOp::Blend => e.vi(3, 0x4C, d, a, b, (s[2] as u8) << 4).end(),
-      HOp::Shift(su, shf) => e.vsh(sh, su, d, a, shf).end(),
-      HOp::Cmp(ck) => {
-        let (va, vb) = if s[2] != NO { (14, 15) } else { (a, b) };
-        if s[2] != NO { e.vops(&[[1, 0xEF, 14, a, s[2] as u8], [1, 0xEF, 15, b, s[2] as u8]]); }
-        e.vcmp(false, ck, d, va, vb, |_| (s[3] != NO).then_some(s[3] as u8)); }
-      HOp::Sel => e.vop(1, 0x76, 15, a, s[3] as u8).vi(3, 0x4C, d, b, s[2] as u8, 15 << 4).end() } }
+      HOp::StoreNarrow(bf, ty, ex) => {
+        let (br, off) = (breg(ra, bf)?, bo(bf)?);
+        if s1 != NO && ex && matches!(ty, ElemTy::U16 | ElemTy::I16 | ElemTy::U8) {
+          e.vop(2, 0x2B, 14, a, b).vi(3, 0x39, 14, 0, 15, 1)
+            .vop_l(0, 2, 0x2B, 14, 14, 15).vi_l(0, 1, 0x70, 14, 0, 14, 0xD8);
+          if ty == ElemTy::U8 {
+            e.vop_l(0, 1, 0x67, 14, 14, 14).vmem([1, 0, 1, 0, 0, 0xD6], 14, br, off).end();
+          } else { e.vmem([1, 0, 2, 0, 0, 0x7F], 14, br, off).end(); }
+        } else {
+          let src = if s1 != NO { e.vex_vshufps(14, a, b, 0x88); e.vex_vpermq(14, 14, 0xD8); 14 } else { a };
+          if matches!(ty, ElemTy::U32 | ElemTy::I32) {
+            e.vmem([1, 1, 2, 0, 0, 0x7F], src, br, off).end();
+          } else if ty == ElemTy::U8 {
+            let cur = if ex { src } else { e.vsh(0x72, 6, 14, src, 24).vsh(0x72, 2, 14, 14, 24); 14 };
+            e.vi(3, 0x39, cur, 0, 15, 1).vop_l(0, 2, 0x2B, 14, cur, 15)
+              .vop_l(0, 1, 0x67, 14, 14, 14).vmem([1, 0, 1, 0, 0, 0xD6], 14, br, off).end();
+          } else if ex {
+            e.vi(3, 0x39, src, 0, 15, 1).vop_l(0, 2, 0x2B, 14, src, 15)
+              .vmem([1, 0, 2, 0, 0, 0x7F], 14, br, off).end();
+          } else {
+            e.vsh(0x72, 6, 14, src, 16).vsh(0x72, 4, 14, 14, 16)
+              .vi(3, 0x39, 14, 0, 15, 1).vop_l(0, 1, 0x6B, 14, 14, 15)
+              .vmem([1, 0, 2, 0, 0, 0x7F], 14, br, off).end();
+          }
+        } }
+      HOp::StoreBallot(bf, inv, lanes) => {
+        e.vr([1, 0, l, 0, 0x50], 0, 0, a, None);
+        if inv { e.emit(&[0x35, if lanes == 4 { 0x0F } else { 0xFF }, 0, 0, 0]); }
+        e.store_eax32(breg(ra, bf)?, bo(bf)?); }
+      HOp::Bin(mp, opc) => e.vop_l(l, mp, opc, d, a, b).end(),
+      HOp::Abs => e.vop_l(l, 2, 0x1E, d, 0, a).end(),
+      HOp::Blend => e.vi_l(l, 3, 0x4C, d, a, b, (s2 as u8) << 4).end(),
+      HOp::Shift(su, shf) => e.vsh_l(l, sh, su, d, a, shf).end(),
+      HOp::Cmp(ck) | HOp::CmpMask(ck) => {
+        let w = if p.is_64 { 2 } else if p.is_u8 { 0 } else { 1 };
+        let (va, vb) = if s2 != NO { (14, 15) } else { (a, b) };
+        if s2 != NO { e.vop_l(l, 1, 0xEF, 14, a, s2 as u8).vop_l(l, 1, 0xEF, 15, b, s2 as u8); }
+        if matches!(op, HOp::CmpMask(_)) { e.vcmp_raw_l(l, w, ck, d, va, vb).end() }
+        else { e.vcmp_l(l, w, ck, d, va, vb, |_| (s3 != NO).then_some(s3 as u8)); } }
+      HOp::Sel => {
+        let (mp, eq) = if p.is_64 { (2, 0x29) } else if p.is_u8 { (1, 0x74) } else { (1, 0x76) };
+        e.vop_l(l, mp, eq, 15, a, s3 as u8).vi_l(l, 3, 0x4C, d, b, s2 as u8, 15 << 4).end(); }
+      HOp::EqPrefixLen(ba, bb, out, lanes) => {
+        let el = u8::from(lanes != 16);
+        e.vmem([1, el, 2, 0, 0, 0x6F], 0, breg(ra, ba)?, bo(ba)?)
+          .vmem([1, el, 2, 0, 0, 0x6F], 1, breg(ra, bb)?, bo(bb)?)
+          .vop_l(el, 1, 0x74, 0, 0, 1).vop_l(el, 1, 0xD7, 0, 0, 0)
+          .emit(&[0xF7, 0xD0]);
+        if lanes == 16 { e.emit(&[0x0D, 0x00, 0x00, 0x01, 0x00]); }
+        e.emit(&[0xF3, 0x0F, 0xBC, 0xC0]).store_eax32(breg(ra, out)?, bo(out)?); } } }
   Ok(()) }
 #[derive(Clone, Copy)] struct TransposeOut { buf: u8, n: usize, lanes: [NodeId; 4] }
 struct Batch4Plan { node_ymm: Vec<Option<u8>>, hoisted: Vec<(u8, i64)>, tr: Option<TransposeOut> }
@@ -553,44 +889,45 @@ fn try_plan_avx2_batch4(k: &Kernel, s: &ScheduleReport, ds: &[Domain], mv: usize
     Some(Op::MemInit | Op::Const(_) | Op::Add(..) | Op::Sub(..) | Op::BitAnd(..) | Op::BitOr(..)
       | Op::BitXor(..) | Op::ShlVar(..) | Op::ShrVarU(..) | Op::Cmp(..) | Op::Select { .. }) => true,
     Some(Op::Load { mem, .. }) => k.nodes.get(*mem) == Some(&Op::MemInit),
-    Some(Op::Mul(a, b)) => (ds[*a].fits_i32() && ds[*b].fits_i32()) || ds[*a].fits_u32() || ds[*b].fits_u32(),
+    Some(Op::Mul(a, b)) => (dom(ds, *a).fits_i32() && dom(ds, *b).fits_i32()) || dom(ds, *a).fits_u32() || dom(ds, *b).fits_u32(),
     Some(Op::Shl(_, sh) | Op::Shr(_, sh) | Op::Ushr(_, sh)) => *sh < 64,
     _ => false }) { return None }
   let cand = matches!(k.outputs.len(), 2 | 4).then(|| {
-    let (nl, ob, mut lanes) = (k.outputs.len(), k.outputs[0].buf, [NO; 4]);
+    let (nl, ob, mut lanes) = (k.outputs.len(), k.outputs.first()?.buf, [NO; 4]);
     let bd = k.bufs.get(ob as usize)?;
     if !is_64(bd.elem_ty) || usize::from(bd.lanes) != nl
       || k.bufs.iter().filter(|b| b.access == BufAccess::MutNoAlias).count() != 1 { return None }
     for o in &k.outputs {
       let ln = usize::from(o.lane);
-      if o.buf != ob || ln >= nl || lanes[ln] != NO
+      let Some(sl) = lanes.get_mut(ln) else { return None };
+      if o.buf != ob || ln >= nl || *sl != NO
         || matches!(k.nodes.get(o.val), Some(Op::Const(_) | Op::MemInit)) { return None }
-      lanes[ln] = o.val; }
-    (!lanes[..nl].contains(&NO)).then_some(TransposeOut { buf: ob, n: nl, lanes }) }).flatten();
+      *sl = o.val; }
+    (!lanes.get(..nl)?.contains(&NO)).then_some(TransposeOut { buf: ob, n: nl, lanes }) }).flatten();
   let (pool, lim14) = ([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13u8], mv.min(14));
   let (node_ymm, used, plim, tr) = cand.and_then(|t| {
     let lim = mv.min(if t.n == 2 { 14 } else { 13 });
-    linear_scan(k, s, &pool[..lim], &t.lanes[..t.n], false).ok().map(|(ny, u)| (ny, u, lim, Some(t)))
-  }).or_else(|| linear_scan(k, s, &pool[..lim14], &[], false).ok().map(|(ny, u)| (ny, u, lim14, None)))?;
+    linear_scan(k, s, pool.get(..lim)?, t.lanes.get(..t.n)?, false).ok().map(|(ny, u)| (ny, u, lim, Some(t)))
+  }).or_else(|| linear_scan(k, s, pool.get(..lim14)?, &[], false).ok().map(|(ny, u)| (ny, u, lim14, None)))?;
   let mut cc: Vec<(i64, usize)> = Vec::new();
   let mut bump = |c, w| if let Some(e) = cc.iter_mut().find(|e| e.0 == c) { e.1 += w } else { cc.push((c, w)) };
   for &op in s.order.iter().filter_map(|&id| k.nodes.get(id)) { match op {
       Op::Cmp(ck, a, b) => {
-        let nb = ck.is_unsigned() && !(ds[a].is_nonneg() && ds[b].is_nonneg());
+        let nb = ck.is_unsigned() && !(dom(ds, a).is_nonneg() && dom(ds, b).is_nonneg());
         for x in [a, b] {
           if let Some(c) = cof(k, x) { bump(if nb { c ^ i64::MIN } else { c }, 2 + usize::from(nb)) }
           else if nb { bump(i64::MIN, 6) } }
         if cmp_inv(ck) { bump(1, 6) } }
       Op::ShlVar(a, b) | Op::ShrVarU(a, b) => {
         if let Some(c) = clit(k, a) { bump(c, 2) }
-        if let Some(c) = clit(k, b) { bump(c & 63, 2) } else if !(ds[b].is_nonneg() && ds[b].hi < 64) { bump(63, 4) } }
+        if let Some(c) = clit(k, b) { bump(c & 63, 2) } else if !(dom(ds, b).is_nonneg() && dom(ds, b).hi < 64) { bump(63, 4) } }
       _ => {
         if matches!(op, Op::Select { .. }) { bump(0, 6) }
         let (kids, n) = op.children();
-        for &kid in &kids[..n] { if let Some(c) = clit(k, kid) { bump(c, 2) } }
+        for &kid in kids.get(..n).unwrap_or(&[]) { if let Some(c) = clit(k, kid) { bump(c, 2) } }
         if let Op::Shr(a, sh) = op { if sh > 0 && !dom(ds, a).is_nonneg() {
           if sh == 63 { bump(0, 3) }
-          else { for (c, w) in [(i64::MIN, 3), (((1u64 << 63) >> sh) as i64, 2)] { bump(c, w) } } } } } } }
+          else { for (c, w) in [(i64::MIN, 3), (((1u64 << 63) >> (sh & 63)) as i64, 2)] { bump(c, w) } } } } } } }
   for o in &k.outputs { if let Some(c) = clit(k, o.val) { bump(c, 2) } }
   cc.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
   let hoisted = (0..plim as u8).filter(|&r| (used & (1u32 << r)) == 0).zip(cc).map(|(r, (c, _))| (r, c)).collect();
@@ -627,11 +964,11 @@ fn emit_x86_batch4_body(e: &mut X86Emit, k: &Kernel, s: &ScheduleReport, ra: &Re
             .vop(2, if bd.elem_ty == ElemTy::I32 { 0x25 } else { 0x35 }, d, 0, d).end() } } }
       Op::Add(a, b) | Op::Sub(a, b) | Op::BitAnd(a, b) | Op::BitOr(a, b) | Op::BitXor(a, b) =>
         ab(e, a, b).map(|(x, y)| e.vop(1, bin_op(op).map_or(0xEF, |t| t.2), d, x, y).end())?,
-      Op::Mul(a, b) => if (ds[a].fits_i32() && ds[b].fits_i32()) || (ds[a].fits_u32() && ds[b].fits_u32()) {
-        let (mp, oc) = if ds[a].fits_i32() && ds[b].fits_i32() { (2, 0x28) } else { (1, 0xF4) };
+      Op::Mul(a, b) => if (dom(ds, a).fits_i32() && dom(ds, b).fits_i32()) || (dom(ds, a).fits_u32() && dom(ds, b).fits_u32()) {
+        let (mp, oc) = if dom(ds, a).fits_i32() && dom(ds, b).fits_i32() { (2, 0x28) } else { (1, 0xF4) };
         ab(e, a, b).map(|(x, y)| e.vop(mp, oc, d, x, y).end())?;
       } else {
-        let (x, y) = if ds[b].fits_u32() { (a, b) } else { (b, a) };
+        let (x, y) = if dom(ds, b).fits_u32() { (a, b) } else { (b, a) };
         let (vx, vy) = ab(e, x, y)?;
         let t = if d == vx { 14 } else if d == vy { 15 } else { d };
         let (lo, add) = if t == d { (14, 14) } else { (d, t) };
@@ -640,25 +977,25 @@ fn emit_x86_batch4_body(e: &mut X86Emit, k: &Kernel, s: &ScheduleReport, ra: &Re
       Op::Shl(a, sh) | Op::Ushr(a, sh) | Op::Shr(a, sh) => {
         let va = p.val(e, k, a, d)?;
         if sh == 0 { if d != va { e.vop(1, 0xEB, d, va, va).end() } }
-        else if !matches!(op, Op::Shr(..)) || ds[a].is_nonneg() {
+        else if !matches!(op, Op::Shr(..)) || dom(ds, a).is_nonneg() {
           e.vsh(0x73, if matches!(op, Op::Shl(..)) { 6 } else { 2 }, d, va, sh).end()
         } else if sh == 63 {
           let zr = p.cst(e, 0, 15);
           e.vop(2, 0x37, d, zr, va).end()
         } else {
-          let (sb, sbs) = (p.cst(e, i64::MIN, 14), p.cst(e, ((1u64 << 63) >> sh) as i64, 15));
+          let (sb, sbs) = (p.cst(e, i64::MIN, 14), p.cst(e, ((1u64 << 63) >> (sh & 63)) as i64, 15));
           e.vop(1, 0xEF, d, va, sb).vsh(0x73, 2, d, d, sh).vop(1, 0xFB, d, d, sbs).end() } }
       Op::ShlVar(a, b) | Op::ShrVarU(a, b) => {
         let va = p.val(e, k, a, 14)?;
         let vb = if let Some(c) = cof(k, b) { p.cst(e, c & 63, 15) } else {
           let r = p.val(e, k, b, 15)?;
-          if ds[b].is_nonneg() && ds[b].hi < 64 { r } else {
+          if dom(ds, b).is_nonneg() && dom(ds, b).hi < 64 { r } else {
             let m = p.cst(e, 63, 15);
             e.vop(1, 0xDB, 15, r, m);
             15 } };
         e.vex_ymm_op_w(2, 1, if matches!(op, Op::ShlVar(..)) { 0x47 } else { 0x45 }, d, va, vb); }
       Op::Cmp(ck, a, b) => {
-        let nb = !cmp_eq(ck) && ck.is_unsigned() && !(ds[a].is_nonneg() && ds[b].is_nonneg());
+        let nb = !cmp_eq(ck) && ck.is_unsigned() && !(dom(ds, a).is_nonneg() && dom(ds, b).is_nonneg());
         let (va, vb) = (p.biased(e, k, a, 14, nb)?, p.biased(e, k, b, 15, nb)?);
         e.vcmp(true, ck, d, va, vb, |em| cmp_inv(ck).then(|| p.cst(em, 1, 15))); }
       Op::Select { cond, t_val, f_val } => {
@@ -755,14 +1092,27 @@ fn bump_x86<'a>(e: &'a mut X86Emit, k: &Kernel, rs: &[u8], m: i32) -> &'a mut X8
     .fold(e, |em, (&r, b)| em.ai(0, r, (b.block_bytes() as i32) * m)) }
 fn step_x86<'a>(e: &'a mut X86Emit, k: &Kernel, rs: &[u8], c: u8, s: u8) -> &'a mut X86Emit {
   bump_x86(e, k, rs, i32::from(s)).i8s(&[[5, c, s], [7, c, s]]) }
-fn vec_loop_x86(e: &mut X86Emit, k: &Kernel, ra: &RegAlloc, cnt: u8, st: u8, pf: i32,
-  mut body: impl FnMut(&mut X86Emit, i32) -> Res<()>) -> Res<()> {
-  let (jb2, top) = (e.i8(7, cnt, st * 2).jcc_placeholder(0x82), e.code.len());
+fn emit_pf_x86(e: &mut X86Emit, k: &Kernel, ra: &RegAlloc, pf: i32) {
   if pf > 0 {
-    for (&br, _) in ra.buf_reg.iter().zip(&k.bufs).filter(|(_, b)| b.access == BufAccess::ReadOnly) {
+    for (&br, _) in ra.buf_reg.iter().zip(&k.bufs).filter(|(_, b)| b.access == BufAccess::ReadOnly && b.lanes > 1) {
       (if br >= 8 { e.raw(&[x86_rex_byte(false, 0, 0, br)]) } else { &mut *e }).raw(&[0x0F, 0x18]).md(1, br, pf);
     }
   }
+}
+fn vec_loop_x86(e: &mut X86Emit, k: &Kernel, ra: &RegAlloc, cnt: u8, st: u8, pf: i32,
+  mut body: impl FnMut(&mut X86Emit, i32) -> Res<()>) -> Res<()> {
+  if k.nodes.len() > 128 {
+    let jb = e.i8(7, cnt, st).jcc_placeholder(0x82);
+    while e.code.len() % 16 != 0 { e.code.push(0x90) }
+    let top = e.code.len();
+    emit_pf_x86(e, k, ra, pf);
+    body(e, 0)?;
+    step_x86(e, k, &ra.buf_reg, cnt, st).jcc(0x83, top).patch(jb, 2);
+    return Ok(()); }
+  let jb2 = e.i8(7, cnt, st * 2).jcc_placeholder(0x82);
+  while e.code.len() % 16 != 0 { e.code.push(0x90) }
+  let top = e.code.len();
+  emit_pf_x86(e, k, ra, pf);
   body(e, 0)?;
   body(e, i32::from(st))?;
   let jb1 = step_x86(e, k, &ra.buf_reg, cnt, st * 2).jcc(0x83, top).patch(jb2, 2).i8(7, cnt, st).jcc_placeholder(0x82);
@@ -778,7 +1128,7 @@ fn x86_frame<'a>(e: &'a mut X86Emit, sv: &[u8], b2: Option<u8>, epi: bool) -> &'
     let r = sv[if epi { sv.len() - 1 - i } else { i }];
     em.e2(if r >= 8 { &[0x41] } else { &[] }, &[(if epi { 0x58 } else { 0x50 }) + (r & 7)]) });
   if epi { e.emit(&[0xC3]) } else if let Some(r) = b2.filter(|&r| r != 2) { e.mr(r, 2) } else { e } }
-fn emit_x86_module(k: &Kernel, base: &Kernel, s: &ScheduleReport, ra: &RegAlloc,
+fn emit_x86_module((k, base): (&Kernel, &Kernel), s: &ScheduleReport, ra: &RegAlloc,
   ds: &[Domain], mv: usize, cb: bool, pf_bytes: usize) -> Res<(ModuleCode, X86VectorMode)> {
   let (mut e, hvec) = (X86Emit::default(),
     (base.nodes.len() < k.nodes.len()).then(|| schedule_and_verify(base, RegBudget { max_gprs: 64, max_vecs: 64 }).ok()
@@ -798,9 +1148,10 @@ fn emit_x86_module(k: &Kernel, base: &Kernel, s: &ScheduleReport, ra: &RegAlloc,
   if b2 == Some(15) && !saved.contains(&15) { saved.push(15) }
   x86_frame(&mut e, &saved, b2, false);
   if let Some(ref hv) = hvec {
-    emit_hvec_consts(&mut e, hv);
-    emit_hvec_body(&mut e, k, hv, ra, 0)?;
-    e.vzu();
+    let hl = u8::from(!hv.is_128 && !hv.is_u8);
+    emit_hvec_consts(&mut e, hv, hl);
+    emit_hvec_body(&mut e, k, hv, ra, 0, hl)?;
+    if hl != 0 { e.vzu(); }
   } else { emit_x86_body(&mut e, k, s, ra, ds)? }
   let k_size = x86_frame(&mut e, &saved, None, true).code.len() as u64;
   while e.code.len() % 16 != 0 { e.code.push(0x90) }
@@ -818,7 +1169,9 @@ fn emit_x86_module(k: &Kernel, base: &Kernel, s: &ScheduleReport, ra: &RegAlloc,
     bump_x86(e.ei32(&[0xE8], 0), k, bsv, 1).i8(0, ch, 0xFF).jcc(0x85, top).patch(jz, 2);
     x86_frame(if pad { e.i8(0, 4, 8) } else { &mut e }, bsv, None, true);
   } else {
-    x86_frame(&mut e, &saved, b2, false);
+    let evac_cnt = nb == 2 && s.order.iter().any(|&id| matches!(k.nodes.get(id), Some(Op::Div(..) | Op::Rem(..))));
+    let (cnt, b2_batch) = if evac_cnt { (R9, Some(R9)) } else { (cnt, b2) };
+    x86_frame(&mut e, &saved, b2_batch, false);
     if let Some(ref b8) = b8_plan {
       let (jb, mut jfp, mut jms) = (e.i8(7, cnt, 8).jcc_placeholder(0x82), None, None);
       if let Some(fp) = b8.fastpath.as_ref().filter(|_| !ra.buf_reg.contains(&11) && cnt != 11) {
@@ -833,7 +1186,9 @@ fn emit_x86_module(k: &Kernel, base: &Kernel, s: &ScheduleReport, ra: &RegAlloc,
         jms = Some(step_x86(&mut e, k, &ra.buf_reg, cnt, 8).jcc_placeholder(0x82));
         e.i8s(&[[0, 11, 1], [7, 11, 2]]).jcc(0x82, fp_hoist);
       } else { for &(r, c) in &b8.hoisted { e.vex_broadcast32_rip(r, c) } }
-      vec_loop_x86(&mut e, k, ra, cnt, 8, (pf_bytes.saturating_mul(2)) as i32, |em, o| crate::batch8::emit_x86_batch8_body(em, k, ra, b8, o))?;
+      vec_loop_x86(&mut e, k, ra, cnt, 8, (pf_bytes.saturating_mul(2)) as i32, |em, o| {
+        crate::batch8::emit_x86_batch8_body(em, k, ra, b8, o)
+      })?;
       for (p, l) in [(jfp, 1), (jms, 2)] { if let Some(p) = p { e.patch(p, l).end() } }
       e.vzu().patch(jb, 2);
     } else if let Some(ref b4) = b4_plan {
@@ -843,9 +1198,22 @@ fn emit_x86_module(k: &Kernel, base: &Kernel, s: &ScheduleReport, ra: &RegAlloc,
       e.vzu().patch(jb, 2); }
     let jz = e.prr(0x85, cnt, cnt).jcc_placeholder(0x84);
     if let Some(ref hv) = hvec {
-      emit_hvec_consts(&mut e, hv);
-      vec_loop_x86(&mut e, k, ra, cnt, 1, pf_bytes as i32, |em, o| emit_hvec_body(em, k, hv, ra, o))?;
-      e.vzu();
+      if hv.is_u8 {
+        let jb = e.i8(7, cnt, 4).jcc_placeholder(0x82);
+        emit_hvec_consts(&mut e, hv, 1);
+        vec_loop_x86(&mut e, k, ra, cnt, 4, pf_bytes as i32, |em, o| emit_hvec_body(em, k, hv, ra, o, 1))?;
+        e.vzu().patch(jb, 2);
+        let jz_tail = e.prr(0x85, cnt, cnt).jcc_placeholder(0x84);
+        emit_hvec_consts(&mut e, hv, 0);
+        let top = e.code.len();
+        emit_hvec_body(&mut e, k, hv, ra, 0, 0)?;
+        bump_x86(&mut e, k, &ra.buf_reg, 1).i8(0, cnt, 0xFF).jcc(0x85, top).patch(jz_tail, 2);
+      } else {
+        let hl = u8::from(!hv.is_128);
+        emit_hvec_consts(&mut e, hv, hl);
+        vec_loop_x86(&mut e, k, ra, cnt, 1, pf_bytes as i32, |em, o| emit_hvec_body(em, k, hv, ra, o, hl))?;
+        if hl != 0 { e.vzu(); }
+      }
     } else {
       let top = e.code.len();
       emit_x86_body(&mut e, k, s, ra, ds)?;
@@ -856,7 +1224,7 @@ fn emit_x86_module(k: &Kernel, base: &Kernel, s: &ScheduleReport, ra: &RegAlloc,
   Ok(((e.code, mod_syms(&k.name, k_size, b_off, b_size), relocs, e.insns), mode)) }
 #[derive(Default)] struct ArmEmit { code: Vec<u8>, insns: usize }
 impl ArmEmit {
-  fn end(&mut self) {}
+  fn end(&mut self) { let _ = self.code.get(0); }
   fn put(&mut self, w: u32) -> &mut Self {
     self.code.extend_from_slice(&w.to_le_bytes());
     self.insns += 1;
@@ -931,28 +1299,106 @@ fn arm_frame<'a>(e: &'a mut ArmEmit, sv: &[u8], epi: bool) -> &'a mut ArmEmit {
   if !sv.is_empty() {
     let (ps, opc) = (sv.len().div_ceil(2), if epi { 0xA940_0000 } else { 0xA900_0000 });
     if !epi { e.put(arm64_imm12(0xD100_0000, (ps as u16) * 16, 31, 31)); }
-    for p in 0..ps {
-      let (r1, r2) = (sv[p * 2], sv.get(p * 2 + 1).copied().unwrap_or(31));
+    for (p, ch) in sv.chunks(2).enumerate() {
+      let (r1, r2) = (ch.first().copied().unwrap_or(31), ch.get(1).copied().unwrap_or(31));
       e.put(opc | ((((p as u32) * 2) & 0x7F) << 15) | ((r2 as u32 & 31) << 10) | (31 << 5) | (r1 as u32 & 31)); }
     if epi { e.put(arm64_imm12(0x9100_0000, (ps as u16) * 16, 31, 31)).end() } }
   if epi { e.put(0xD65F_03C0) } else { e } }
-fn emit_arm_module(k: &Kernel, s: &ScheduleReport, ra: &RegAlloc, ds: &[Domain], cb: bool) -> Res<ModuleCode> {
+fn can_arm_neon_hvec(p: &HVecPlan) -> bool {
+  p.is_128 && !p.is_64 && !p.is_u8 && p.steps.iter().all(|s| match s.0 {
+    HOp::Load(_, ElemTy::I32 | ElemTy::U32, 0) | HOp::Store(_, None, 0)
+    | HOp::StoreBallot(_, _, 4) | HOp::EqPrefixLen(_, _, _, 16) | HOp::CmpMask(_) => true,
+    HOp::Broadcast32(_, dp) => dp >= 0 && (dp % 4) == 0,
+    HOp::Bin(1, 0xFE | 0xFA | 0xDB | 0xEB | 0xEF) | HOp::Bin(2, 0x40) => true,
+    HOp::Shift(2 | 4 | 6, 1..=31) => true,
+    _ => false,
+  })
+}
+fn emit_arm_hvec_consts(e: &mut ArmEmit, p: &HVecPlan) {
+  for &(r, v) in &p.consts {
+    e.m64(16, (v as u32) as u64, false).put(0x4E04_0C00 | (16 << 5) | (u32::from(r) & 31));
+  }
+}
+fn emit_arm_hvec_body(e: &mut ArmEmit, p: &HVecPlan, ra: &RegAlloc) -> Res<()> {
+  for &HStep(op, dst, [s0, s1, s2, _]) in &p.steps {
+    let (d, a, b) = (dst as u8, s0 as u8, s1 as u8);
+    match op {
+      HOp::Load(bf, _, 0) => e.put(0x3DC0_0000 | ((u32::from(breg(ra, bf)?) & 31) << 5) | (u32::from(d) & 31)).end(),
+      HOp::Broadcast32(bf, dp) => {
+        e.ldst(ElemTy::U32, 16, breg(ra, bf)?, (dp / 4) as u8, false)
+          .put(0x4E04_0C00 | (16 << 5) | (u32::from(d) & 31)); }
+      HOp::Store(bf, None, 0) => {
+        e.put(0x3D80_0000 | ((u32::from(breg(ra, bf)?) & 31) << 5) | (u32::from(a) & 31)).end()
+      }
+      HOp::StoreBallot(bf, inv, 4) => {
+        e.m64(16, 0x0000_0002_0000_0001, false).m64(17, 0x0000_0008_0000_0004, false)
+          .puts(&[0x9E67_0000 | (16 << 5) | 16, 0x4E18_1C00 | (17 << 5) | 16,
+            arm64_rrr(0x4E20_1C00, 16, 0, a, 17), 0x4EB1_B800 | (17 << 5) | 17, 0x1E26_0000 | (17 << 5) | 16]);
+        if inv { e.m64(17, 0x0F, false).put(arm64_rrr(0xCA00_0000, 17, 0, 16, 16)); }
+        e.ldst(ElemTy::U32, 16, breg(ra, bf)?, 0, true); }
+      HOp::Bin(mp, opc) => {
+        let hi = match (mp, opc) {
+          (1, 0xFE) => 0x4EA0_8400, (1, 0xFA) => 0x6EA0_8400, (1, 0xDB) => 0x4E20_1C00,
+          (1, 0xEB) => 0x4EA0_1C00, (1, 0xEF) => 0x6E20_1C00, _ => 0x4EA0_9C00,
+        };
+        e.put(arm64_rrr(hi, b, 0, a, d)); }
+      HOp::Shift(su, shf) => {
+        let sm = u32::from(shf & 31);
+        let (hi, imm) = match su {
+          6 => (0x4F00_5400u32, 32 + sm),
+          4 => (0x4F00_0400u32, 64 - sm),
+          _ => (0x6F00_0400u32, 64 - sm),
+        };
+        e.put(hi | ((imm & 0x7F) << 16) | ((u32::from(a) & 31) << 5) | (u32::from(d) & 31)); }
+      HOp::CmpMask(ck) => {
+        let (va, vb) = if s2 != NO {
+          e.puts(&[arm64_rrr(0x6E20_1C00, s2 as u8, 0, a, 16), arm64_rrr(0x6E20_1C00, s2 as u8, 0, b, 17)]);
+          (16, 17)
+        } else { (a, b) };
+        if cmp_eq(ck) { e.put(arm64_rrr(0x6EA0_8C00, vb, 0, va, d)); } else {
+          let fl = matches!(ck, CmpKind::Lt | CmpKind::Ge | CmpKind::Ult | CmpKind::Uge);
+          let (x, y) = if fl { (vb, va) } else { (va, vb) };
+          e.put(arm64_rrr(0x4EA0_3400, y, 0, x, d)); } }
+      HOp::EqPrefixLen(ba, bb, out, 16) => {
+        e.puts(&[
+          0x3DC0_0000 | ((u32::from(breg(ra, ba)?) & 31) << 5),
+          0x3DC0_0000 | ((u32::from(breg(ra, bb)?) & 31) << 5) | 1,
+          arm64_rrr(0x6E20_8C00, 1, 0, 0, 0), 0x6E20_5800, 0x0F0C_8400, 0x9E66_0010,
+          arm64_rrr(0xDAC0_0000, 0, 0, 16, 16), arm64_rrr(0xDAC0_1000, 0, 0, 16, 16), 0xD342_FE10,
+        ]).ldst(ElemTy::U32, 16, breg(ra, out)?, 0, true); }
+      _ => return Err(berr("unsupported arm64 neon hvec op")) } }
+  Ok(()) }
+fn emit_arm_module(
+  (k, base): (&Kernel, &Kernel), s: &ScheduleReport, ra: &RegAlloc, ds: &[Domain], cb: bool,
+) -> Res<ModuleCode> {
+  let neon_hvec = (base.nodes.len() < k.nodes.len())
+    .then(|| schedule_and_verify(base, RegBudget { max_gprs: 64, max_vecs: 64 }).ok()
+      .and_then(|bs| try_plan_hvec(base, &bs, &base.infer_domains(), 8))).flatten()
+    .or_else(|| try_plan_hvec(k, s, ds, 8)).filter(can_arm_neon_hvec);
   let mut e = ArmEmit::default();
-  arm_frame(&mut e, &ra.callee_saved, false);
-  emit_arm_body(&mut e, k, s, ra, ds)?;
-  let k_size = arm_frame(&mut e, &ra.callee_saved, true).code.len() as u64;
+  let saved: &[u8] = if neon_hvec.is_some() { &[] } else { &ra.callee_saved };
+  arm_frame(&mut e, saved, false);
+  if let Some(ref hv) = neon_hvec {
+    emit_arm_hvec_consts(&mut e, hv);
+    emit_arm_hvec_body(&mut e, hv, ra)?;
+  } else { emit_arm_body(&mut e, k, s, ra, ds)? }
+  let k_size = arm_frame(&mut e, saved, true).code.len() as u64;
   while e.code.len() % 16 != 0 { e.put(0xD503_201F); }
   let (b_off, nb, mut relocs) = (e.code.len() as u64, k.bufs.len(), Vec::new());
   let (sv, pb, cr) = if cb { (std::iter::once(30).chain((0..=nb).map(|i| 19 + i as u8)).collect(), 19, 19 + nb as u8)
-  } else { (ra.callee_saved.clone(), 0, nb as u8) };
+  } else { (saved.to_vec(), 0, nb as u8) };
   arm_frame(&mut e, &sv, false);
   if cb { (0..nb).fold(e.mv(cr, nb as u8), |e, i| e.mv(19 + i as u8, i as u8)); }
-  let (cbz, top) = (e.code.len(), e.put(0xB400_0000 | (cr as u32 & 31)).code.len());
+  let cbz = e.code.len();
+  e.put(0xB400_0000 | (cr as u32 & 31));
+  if !cb { if let Some(ref hv) = neon_hvec { emit_arm_hvec_consts(&mut e, hv); } }
+  let top = e.code.len();
   if cb {
     (0..nb).fold(&mut e, |e, i| e.mv(i as u8, 19 + i as u8));
     relocs.push(ElfReloc { offset: e.code.len() as u64, sym_idx: 0, r_type: R_AARCH64_CALL26, addend: 0 });
     e.put(0x9400_0000);
-  } else { emit_arm_body(&mut e, k, s, ra, ds)? }
+  } else if let Some(ref hv) = neon_hvec { emit_arm_hvec_body(&mut e, hv, ra)? }
+  else { emit_arm_body(&mut e, k, s, ra, ds)? }
   for (i, b) in k.bufs.iter().enumerate().filter(|(_, b)| !matches!(b.access, BufAccess::LookupTable(_))) {
     e.put(arm64_imm12(0x9100_0000, b.block_bytes() as u16, pb + i as u8, pb + i as u8)); }
   let bk = ((top as isize) - (e.put(arm64_imm12(0xF100_0000, 1, cr, cr)).code.len() as isize)) / 4;
@@ -987,12 +1433,10 @@ fn emit_ffi_shim(k: &Kernel, ks: &str, bs: &str) -> (String, usize) {
 type PackedExecData = (Vec<u8>, Vec<u64>, usize, Option<(u64, usize)>);
 type StartOut = Res<(Vec<u8>, usize)>;
 type LowerOut = Res<(Kernel, RegAlloc, ModuleCode, X86VectorMode)>;
-pub const fn fnv1a64(bytes: &[u8]) -> u64 {
-  let (mut h, mut i) = (0xcbf2_9ce4_8422_2325u64, 0usize);
-  while i < bytes.len() {
-    h ^= bytes[i] as u64;
-    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    i += 1;
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+  let mut h = 0xcbf2_9ce4_8422_2325u64;
+  for &b in bytes.iter() {
+    h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
   }
   h
 }
@@ -1014,20 +1458,19 @@ fn sample_domain(rng: &mut u64, d: Domain, idx: usize) -> i64 {
   if d.is_empty() { return 0; }
   let (lo, hi) = (i128::from(d.lo), i128::from(d.hi));
   if lo == hi { return d.lo; }
-  let m = i128::from(d.modulus.max(1));
-  if m > 1 {
-    let count = ((hi - lo) / m) + 1;
-    let step = if idx == 0 { 0 } else if idx == 1 { count - 1 }
-      else { (u128::from(r) % (count as u128)) as i128 };
-    return (lo + step * m) as i64;
+  let um = (d.modulus.max(1)) as u128;
+  if um > 1 {
+    let count = (((hi - lo) as u128) / um.max(1)).saturating_add(1).max(1);
+    let step = if idx == 0 { 0u128 } else if idx == 1 { count - 1 }
+      else { u128::from(r) % count.max(1) };
+    return (lo + ((step * um) as i128)) as i64;
   }
   let corners = [d.lo, d.hi, -1, 0, 1, -255, 255, -32_768, 32_767, i32::MIN as i64, i32::MAX as i64];
-  if idx < corners.len() {
-    let c = corners[idx];
+  if let Some(&c) = corners.get(idx) {
     if c >= d.lo && c <= d.hi { return c; }
   }
   let span = (hi - lo) as u128;
-  if span == u128::MAX { r as i64 } else { (lo + ((u128::from(r) % (span + 1)) as i128)) as i64 }
+  if span == u128::MAX { r as i64 } else { (lo + ((u128::from(r) % span.saturating_add(1).max(1)) as i128)) as i64 }
 }
 pub fn build_bench_inputs(k: &Kernel, blocks: usize, seed: u64) -> Vec<Vec<i64>> {
   let mut rng = seed ^ 0x517c_c1b7_2722_0a95;
@@ -1047,44 +1490,70 @@ pub fn build_bench_inputs(k: &Kernel, blocks: usize, seed: u64) -> Vec<Vec<i64>>
     }).collect()
   }).collect()
 }
+fn fnv1a64_step8(bytes: &[u8; 8], state: &[u64; 1], out_state: &mut [u64; 1]) {
+  let mut h = state[0];
+  for k in 0..8usize {
+    h = (h ^ (bytes[k] as u64)).wrapping_mul(0x0000_0100_0000_01b3_u64);
+  }
+  out_state[0] = h;
+}
+fn gather_block_slices<'a, T>(k: &Kernel, bufs: &'a [Vec<T>], blk: usize, out: &mut Vec<&'a [T]>) {
+  out.clear();
+  for (i, b) in k.bufs.iter().enumerate() {
+    if let BufAccess::LookupTable(l) = b.access {
+      if let Some(sl) = bufs.get(i).and_then(|v| v.get(..l)) { out.push(sl); }
+    } else {
+      let ln = usize::from(b.lanes);
+      if let Some(sl) = bufs.get(i).and_then(|v| v.get(blk * ln..(blk + 1) * ln)) { out.push(sl); }
+    }
+  }
+}
 pub fn eval_primary_output_checksum(k: &Kernel, inputs: &[Vec<i64>], blocks: usize) -> Res<(u64, usize)> {
   let primary_idx = k.bufs.iter().position(|b| matches!(b.access, BufAccess::MutNoAlias))
     .ok_or_else(|| berr("kernel has no MutNoAlias output buffer"))?;
   let out_decl = &k.bufs[primary_idx];
   let out_lanes = usize::from(out_decl.lanes);
   let mut bytes = Vec::with_capacity(blocks.saturating_mul(out_decl.block_bytes()));
-  if k.has_f32() {
-    let fbufs: Vec<Vec<f32>> = inputs.iter()
-      .map(|v| v.iter().map(|&x| f32::from_bits(x as u32)).collect()).collect();
-    let mut slices: Vec<&[f32]> = Vec::with_capacity(k.bufs.len());
-    for blk in 0..blocks {
-      slices.clear();
-      for (i, b) in k.bufs.iter().enumerate() {
-        if let BufAccess::LookupTable(l) = b.access { slices.push(&fbufs[i][..l]); }
-        else {
-          let ln = usize::from(b.lanes);
-          slices.push(&fbufs[i][blk * ln..(blk + 1) * ln]);
-        }
+  let (mut hash, mut hashed) = (0xcbf2_9ce4_8422_2325u64, 0usize);
+  let (mut blk8, mut nh, mut h_in) = ([0u8; 8], [0u64], [0u64]);
+  let fbufs: Option<Vec<Vec<f32>>> = k.has_f32().then(|| {
+    inputs.iter().map(|v| v.iter().map(|&x| f32::from_bits(x as u32)).collect()).collect()
+  });
+  let (mut fslices, mut islices) = (Vec::with_capacity(k.bufs.len()), Vec::with_capacity(k.bufs.len()));
+  for blk in 0..blocks {
+    if let Some(fb) = &fbufs {
+      gather_block_slices(k, fb, blk, &mut fslices);
+      if let Ok(res) = k.eval_f32(&fslices) {
+        res[primary_idx].iter().take(out_lanes).for_each(|v| bytes.extend_from_slice(&v.to_le_bytes()));
+      } else {
+        gather_block_slices(k, inputs, blk, &mut islices);
+        let res = k.eval_lanes(&islices)?;
+        res[primary_idx].iter().take(out_lanes).for_each(|&v| out_decl.elem_ty.push_le_elem(&mut bytes, v));
       }
-      let res = k.eval_f32(&slices)?;
-      for &v in res[primary_idx].iter().take(out_lanes) { bytes.extend_from_slice(&v.to_le_bytes()); }
+    } else {
+      gather_block_slices(k, inputs, blk, &mut islices);
+      let res = k.eval_lanes(&islices)?;
+      res[primary_idx].iter().take(out_lanes).for_each(|&v| out_decl.elem_ty.push_le_elem(&mut bytes, v));
     }
-  } else {
-    let mut slices: Vec<&[i64]> = Vec::with_capacity(k.bufs.len());
-    for blk in 0..blocks {
-      slices.clear();
-      for (i, b) in k.bufs.iter().enumerate() {
-        if let BufAccess::LookupTable(l) = b.access { slices.push(&inputs[i][..l]); }
-        else {
-          let ln = usize::from(b.lanes);
-          slices.push(&inputs[i][blk * ln..(blk + 1) * ln]);
-        }
-      }
-      let res = k.eval(&slices)?;
-      for &v in res[primary_idx].iter().take(out_lanes) { out_decl.elem_ty.push_le_elem(&mut bytes, v); }
+    while hashed + 8 <= bytes.len() {
+      blk8.copy_from_slice(&bytes[hashed..hashed + 8]);
+      h_in[0] = hash;
+      fnv1a64_step8(&blk8, &h_in, &mut nh);
+      (hash, hashed) = (nh[0], hashed + 8);
     }
   }
-  Ok((fnv1a64(&bytes), bytes.len()))
+  for &b in &bytes[hashed..] {
+    hash = (hash ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01b3_u64);
+  }
+  Ok((hash, bytes.len()))
+}
+fn pack_one_buf(b: &BufDecl, sl: &[i64], blocks: usize, data: &mut Vec<u8>) -> u64 {
+  while data.len() % 64 != 0 { data.push(0); }
+  let off = data.len() as u64;
+  let cnt = if let BufAccess::LookupTable(l) = b.access { l }
+    else { blocks.saturating_mul(usize::from(b.lanes)) };
+  for j in 0..cnt { b.elem_ty.push_le_elem(data, sl.get(j).copied().unwrap_or(0)); }
+  off
 }
 fn pack_exec_data(k: &Kernel, inputs: &[&[i64]]) -> Res<PackedExecData> {
   let blocks = if inputs.is_empty() { 1 } else {
@@ -1095,20 +1564,22 @@ fn pack_exec_data(k: &Kernel, inputs: &[&[i64]]) -> Res<PackedExecData> {
         if sl.len() < l { return Err(CompileError::OutOfBounds { idx: sl.len() as i64, limit: l as i64 }) }
       } else {
         let ln = usize::from(b.lanes);
-        if ln == 0 || sl.len() % ln != 0 { return Err(berr("standalone input length not multiple of lanes")) }
-        if bo.is_some_and(|p| p != sl.len() / ln) { return Err(berr("mismatched standalone block counts")) }
-        bo = Some(sl.len() / ln) } }
+        let ln_nz = ln.max(1);
+        if ln == 0 || sl.len() % ln_nz != 0 { return Err(berr("standalone input length not multiple of lanes")) }
+        let blks = sl.len() / ln_nz;
+        if bo.is_some_and(|p| p != blks) { return Err(berr("mismatched standalone block counts")) }
+        bo = Some(blks) } }
     bo.unwrap_or(1) };
   let (mut data, mut offs, mut po) = (Vec::new(), Vec::with_capacity(k.bufs.len()), None);
   for (i, b) in k.bufs.iter().enumerate() {
-    while data.len() % 64 != 0 { data.push(0) }
-    let off = data.len() as u64;
+    let off = pack_one_buf(b, inputs.get(i).copied().unwrap_or(&[]), blocks, &mut data);
     offs.push(off);
-    let cnt = if let BufAccess::LookupTable(l) = b.access { l } else { blocks.saturating_mul(usize::from(b.lanes)) };
-    let sl = inputs.get(i).copied().unwrap_or(&[]);
-    for j in 0..cnt { b.elem_ty.push_le_elem(&mut data, sl.get(j).copied().unwrap_or(0)) }
-    if b.access == BufAccess::MutNoAlias && po.is_none() { po = Some((off, blocks.saturating_mul(b.block_bytes()))) } }
-  Ok((data, offs, blocks, po)) }
+    if b.access == BufAccess::MutNoAlias && po.is_none() {
+      po = Some((off, blocks.saturating_mul(b.block_bytes())));
+    }
+  }
+  Ok((data, offs, blocks, po))
+}
 fn emit_x86_start(so: usize, bo: u64, dv: u64, bs: &[u64], bl: usize, po: Option<(u64, usize)>) -> StartOut {
   let mut e = X86Emit::default();
   e.emit(&[0x48, 0x83, 0xE4, 0xF0]);
@@ -1153,7 +1624,7 @@ fn emit_x86_bench_loop(e: &mut X86Emit, so: usize, bo: u64, dv: u64, bs: &[u64],
   Ok(())
 }
 fn emit_x86_bench_start(so: usize, bo: u64, dv: u64, bs: &[u64], bl: usize,
-  po: Option<(u64, usize)>, warmup_iters: usize, bench_iters: usize) -> StartOut {
+  po: Option<(u64, usize)>, (warmup_iters, bench_iters): (usize, usize)) -> StartOut {
   let mut e = X86Emit::default();
   e.seq(&[&[0x48, 0x83, 0xE4, 0xF0], &[0x48, 0x83, 0xEC, 0x40]]);
   emit_x86_bench_loop(&mut e, so, bo, dv, bs, bl, warmup_iters)?;
@@ -1196,7 +1667,16 @@ fn emit_x86_bench_start(so: usize, bo: u64, dv: u64, bs: &[u64], bl: usize,
   ]);
   Ok((e.code, e.insns))
 }
-fn lower_kernel_code_opts(k: &Kernel, b: RegBudget, isa: TargetIsa, opt: bool, cb: bool, pf_bytes: usize) -> LowerOut {
+fn has_avx512_wide_lanes(k: &Kernel) -> bool {
+  k.bufs.iter().any(|b| match b.elem_ty {
+    ElemTy::U32 | ElemTy::I32 => usize::from(b.lanes) == 16,
+    ElemTy::U8 => usize::from(b.lanes) == AVX512_U8_LANES,
+    _ => false,
+  })
+}
+fn lower_kernel_code_opts(
+  k: &Kernel, b: RegBudget, isa: TargetIsa, opt: bool, cb: bool, pf_bytes: usize, prefer_avx512: bool,
+) -> LowerOut {
   k.validate()?;
   let base = if opt { optimize_kernel(k)? } else { k.clone() };
   if base.has_f32() && isa == TargetIsa::X86_64 {
@@ -1205,17 +1685,32 @@ fn lower_kernel_code_opts(k: &Kernel, b: RegBudget, isa: TargetIsa, opt: bool, c
     let (ra, m) = crate::avx512::emit_x86_avx512_f32_module(&base, &sched, fb)?;
     return Ok((base, ra, m, X86VectorMode::Avx512F32));
   }
+  if isa == TargetIsa::X86_64 && !cb && (prefer_avx512 || has_avx512_wide_lanes(&base)) {
+    let hb = RegBudget { max_gprs: b.max_gprs.max(32), max_vecs: b.max_vecs.max(160) };
+    if let Ok(sched) = schedule_and_verify(&base, hb) {
+      let ds = base.infer_domains();
+      if let Some((ra, m)) = crate::avx512::try_emit_avx512_horiz_module(&base, &sched, &ds, pf_bytes)? {
+        return Ok((base, ra, m, X86VectorMode::HorizontalI32x8));
+      }
+    }
+  }
   let ts = |kn: &Kernel| schedule_and_verify(kn, b).and_then(|s| allocate_registers(kn, &s, isa, b).map(|r| (s, r)));
   let (low, (sched, ra)) = match ts(&base) {
     Ok(p) => (base.clone(), p),
     Err(e @ CompileError::RegisterSpill { .. }) => remat_try(&base, &[1, 3, 6, 12, 24, 48], |c| ts(c).ok()).ok_or(e)?,
     Err(e) => return Err(e) };
   let ds = low.infer_domains();
-  let (m, mode) = if isa == TargetIsa::X86_64 { emit_x86_module(&low, &base, &sched, &ra, &ds, b.max_vecs, cb, pf_bytes)? }
-    else { (emit_arm_module(&low, &sched, &ra, &ds, cb)?, X86VectorMode::ScalarFallback) };
+  let (m, mode) = if isa == TargetIsa::X86_64 {
+    emit_x86_module((&low, &base), &sched, &ra, &ds, b.max_vecs, cb, pf_bytes)?
+  } else {
+    (emit_arm_module((&low, &base), &sched, &ra, &ds, cb)?, X86VectorMode::ScalarFallback)
+  };
   Ok((low, ra, m, mode)) }
-pub fn emit_kernel_elf_with_pf(k: &Kernel, b: RegBudget, isa: TargetIsa, opt: bool, cb: bool, pf_bytes: usize) -> Res<CompiledObject> {
-  let (low, ra, (code_bytes, syms, relocs, direct_insns), vector_mode) = lower_kernel_code_opts(k, b, isa, opt, cb, pf_bytes)?;
+fn emit_kernel_elf_opts(
+  k: &Kernel, b: RegBudget, isa: TargetIsa, opt: bool, cb: bool, pf_bytes: usize, prefer_avx512: bool,
+) -> Res<CompiledObject> {
+  let (low, ra, (code_bytes, syms, relocs, direct_insns), vector_mode) =
+    lower_kernel_code_opts(k, b, isa, opt, cb, pf_bytes, prefer_avx512)?;
   let elf_bytes = emit_elf64_object(isa, &code_bytes, &syms, &relocs)?;
   let sum = verify_elf64_object(&elf_bytes)?;
   if sum.machine != isa.e_machine() || !sum.has_nonexec_gnu_stack || sum.symbols.len() != 2 {
@@ -1226,65 +1721,224 @@ pub fn emit_kernel_elf_with_pf(k: &Kernel, b: RegBudget, isa: TargetIsa, opt: bo
   Ok(CompiledObject { isa, vector_mode, kernel_sym, batch_sym, code_bytes, elf_bytes, direct_insns, shim_glue_insns,
     direct_share_pct: if tot == 0 { 100 } else { ((direct_insns * 100) / tot) as u8 },
     zero_spills: ra.spills == 0, rust_ffi_shim }) }
+pub fn emit_kernel_elf_with_pf(
+  k: &Kernel, b: RegBudget, isa: TargetIsa, opt: bool, cb: bool, pf_bytes: usize,
+) -> Res<CompiledObject> {
+  emit_kernel_elf_opts(k, b, isa, opt, cb, pf_bytes, false) }
 pub fn emit_kernel_elf(k: &Kernel, b: RegBudget, isa: TargetIsa, opt: bool, cb: bool) -> Res<CompiledObject> {
   emit_kernel_elf_with_pf(k, b, isa, opt, cb, 256) }
 pub fn compile_kernel_direct(k: &Kernel, b: RegBudget, isa: TargetIsa) -> Res<CompiledObject> {
   emit_kernel_elf(k, b, isa, true, false) }
+fn is_avx512_profile(p: &CpuProfile) -> bool {
+  matches!(p.simd, SimdTier::Avx512Split256 | SimdTier::Avx512Native512)
+}
 pub fn compile_kernel_direct_for_profile(k: &Kernel, profile: &CpuProfile, isa: TargetIsa) -> Res<CompiledObject> {
-  emit_kernel_elf_with_pf(k, profile.reg_budget(), isa, true, false, profile.prefetch_distance_bytes()) }
+  emit_kernel_elf_opts(
+    k, profile.reg_budget(), isa, true, false, profile.prefetch_distance_bytes(), is_avx512_profile(profile),
+  ) }
+pub(crate) fn direct_insns_preoptimized(k: &Kernel, scratch: &[usize], profile: &CpuProfile, isa: TargetIsa) -> Res<usize> {
+  let _ = scratch.len();
+  lower_kernel_code_opts(
+    k, profile.reg_budget(), isa, false, false, profile.prefetch_distance_bytes(), is_avx512_profile(profile),
+  ).map(|(_, _, (_, _, _, insns), _)| insns) }
 pub fn compile_rust_to_elf(src: &str, b: RegBudget, isa: TargetIsa) -> Res<CompiledObject> {
   compile_kernel_direct(&parse_rust_kernel(src)?, b, isa) }
-pub fn compile_standalone_elf_exec_with_pf(k: &Kernel, b: RegBudget, isa: TargetIsa, inp: &[&[i64]], pf_bytes: usize) -> Res<StandaloneExec> {
-  let (low, ra, (mut code_bytes, mut syms, _, mut direct_insns), vector_mode) = lower_kernel_code_opts(k, b, isa, true, false, pf_bytes)?;
-  let (data, boffs, blocks, pout) = pack_exec_data(&low, inp)?;
+type PipePlan = (u64, Vec<(u64, usize, BufAccess)>);
+type ExecOut = (Vec<u8>, Vec<u8>, Vec<ElfSymbol>, usize, u64, u64);
+fn pad_code16(code: &mut Vec<u8>, isa: TargetIsa) {
   let pad: &[u8] = if isa == TargetIsa::X86_64 { &[0x90] } else { &0xD503_201Fu32.to_le_bytes() };
-  while code_bytes.len() % 16 != 0 { code_bytes.extend_from_slice(pad) }
-  let (boff, soff) = (syms.get(1).ok_or_else(|| berr("missing batch symbol"))?.offset, code_bytes.len());
-  let emit_st = |va: u64| match isa {
-    TargetIsa::X86_64 => emit_x86_start(soff, boff, va, &boffs, blocks, pout),
-    TargetIsa::Aarch64 => emit_arm_start(soff, boff, va, &boffs, blocks, pout) };
-  let (p1, _) = emit_st(0)?;
+  while code.len() % 16 != 0 { code.extend_from_slice(pad); } }
+fn finish_elf_exec(isa: TargetIsa, mut code: Vec<u8>, mut syms: Vec<ElfSymbol>, mut insns: usize,
+  data: &[u8], bss_size: usize, mut emit_st: impl FnMut(usize, u64) -> StartOut) -> Res<ExecOut> {
+  pad_code16(&mut code, isa);
+  let soff = code.len();
+  let (p1, _) = emit_st(soff, 0)?;
   let data_vaddr = elf64_exec_data_vaddr(soff + p1.len());
-  let (sb, si) = emit_st(data_vaddr)?;
-  if sb.len() != p1.len() { return Err(berr("standalone _start length invariance violated")) }
-  code_bytes.extend_from_slice(&sb);
-  direct_insns += si;
+  let (sb, si) = emit_st(soff, data_vaddr)?;
+  if sb.len() != p1.len() { return Err(berr("_start length invariance violated")) }
+  code.extend_from_slice(&sb);
+  insns += si;
   syms.push(ElfSymbol { name: String::from("_start"), offset: soff as u64, size: sb.len() as u64 });
-  let elf_bytes = emit_elf64_executable(isa, &code_bytes, soff as u64, &data, 0, &syms)?;
-  let (sum, entry_vaddr) = (verify_elf64_executable(&elf_bytes)?, ELF_EXEC_TEXT_VADDR + soff as u64);
-  if sum.machine != isa.e_machine() || !sum.has_nonexec_gnu_stack || sum.symbols.len() != 3
-    || sum.entry_vaddr != entry_vaddr || sum.data_vaddr != data_vaddr {
-    return Err(berr("elf64 exec airlock verification mismatch")) }
+  let (elf_bytes, _) = emit_verified_elf64_exec(isa, &code, soff as u64, data, bss_size, &syms)?;
+  Ok((code, elf_bytes, syms, insns, ELF_EXEC_TEXT_VADDR + soff as u64, data_vaddr)) }
+fn emit_x86_pipe_start(
+  e: &mut X86Emit, so: usize, plans: &[PipePlan], dv: u64, max_blocks: usize,
+) -> Res<()> {
+  let rel = |em: &X86Emit, dst: usize| (dst as isize - (em.code.len() + 5) as isize) as i32;
+  let j_main = e.emit(&[0x48, 0x83, 0xE4, 0xF0]).m64(12, dv).jph(&[0xE9]);
+  let exit_off = e.code.len();
+  let io_off = e.seq(&[&[0xB8, 0xE7, 0, 0, 0], &[0x0F, 0x05], &[0x0F, 0x0B]]).code.len();
+  let (jz_done, io_lp) = (e.prr(0x85, 2, 2).jcc_placeholder(0x84), e.code.len());
+  let jle_done = e.mr(0, 8).mr(7, 9).emit(&[0x0F, 0x05]).i8(7, 0, 0xFC)
+    .jcc(0x84, io_lp).prr(0x85, 0, 0).jcc_placeholder(0x8E);
+  let main_top = e.prr(0x01, 0, 6).prr(0x29, 0, 2).jcc(0x85, io_lp)
+    .patch(jz_done, 2).patch(jle_done, 2).emit(&[0xC3]).patch(j_main, 1).code.len();
+  let r = rel(e.mi(8, 0).mi(9, 0).mr(6, 12).mi(2, 8), io_off);
+  let j_hdr_ok = e.ei32(&[0xE8], r).prr(0x85, 2, 2).jcc_placeholder(0x84);
+  let (j_e1a, j_e1b) = (e.prr(0x85, 0, 0).jcc_placeholder(0x85), e.i8(7, 2, 8).jcc_placeholder(0x85));
+  let rx0 = rel(e.mi(7, 0), exit_off);
+  let err1 = e.ei32(&[0xE9], rx0).patch(j_e1a, 2).patch(j_e1b, 2).code.len();
+  let rx1 = rel(e.mi(7, 1), exit_off);
+  e.ei32(&[0xE9], rx1).patch(j_hdr_ok, 2)
+    .lp(ElemTy::U32, 14, 0, 12).md(14, 12, 0).lp(ElemTy::U32, 13, 0, 12).md(13, 12, 4);
+  let j_b_oob = e.ai(7, 13, max_blocks as i32).jcc_placeholder(0x87);
+  let j_o_oob = e.ai(7, 14, plans.len() as i32).jcc_placeholder(0x83);
+  e.prr(0x85, 13, 13).jcc(0x84, main_top);
+  let emit_io = |e: &mut X86Emit, bufs: &[(u64, usize, BufAccess)], want: BufAccess, fd: i64| {
+    for &(off, bb, acc) in bufs { if acc == want {
+      let r = rel(e.mi(8, fd).mi(9, fd).m64(6, dv.saturating_add(off))
+        .ei32(&[x86_rex_w(2, 13), 0x69, x86_modrm(3, 2, 13)], bb as i32), io_off);
+      e.ei32(&[0xE8], r).prr(0x85, 2, 2).jcc(0x85, err1);
+    } } };
+  for (idx, (boff, bufs)) in plans.iter().enumerate() {
+    let j_next = e.ai(7, 14, idx as i32).jcc_placeholder(0x85);
+    emit_io(e, bufs, BufAccess::ReadOnly, 0);
+    for (bi, &(off, _, _)) in bufs.iter().enumerate() {
+      e.m64(*X86_ARGS.get(bi).ok_or_else(|| berr("x86_64 pipe arg overflow"))?, dv.saturating_add(off)); }
+    e.mr(*X86_ARGS.get(bufs.len()).ok_or_else(|| berr("x86_64 pipe count overflow"))?, 13);
+    e.ei32(&[0xE8], ((*boff as isize) - ((so + e.code.len() + 5) as isize)) as i32);
+    emit_io(e, bufs, BufAccess::MutNoAlias, 1);
+    let rm = rel(e, main_top);
+    e.ei32(&[0xE9], rm).patch(j_next, 2); }
+  let rx2 = rel(e.patch(j_b_oob, 2).patch(j_o_oob, 2).mi(7, 2), exit_off);
+  e.ei32(&[0xE9], rx2);
+  Ok(()) }
+fn arm_b_word(from: usize, to: usize, link: bool) -> u32 {
+  (if link { 0x9400_0000 } else { 0x1400_0000 }) | ((((to as isize - from as isize) / 4) as u32) & 0x03FF_FFFF) }
+fn arm_patch19(code: &mut [u8], pos: usize, target: usize) {
+  if let Some(s) = code.get_mut(pos..pos + 4) {
+    let w = (u32::from_le_bytes([s[0], s[1], s[2], s[3]]) & !0x00FF_FFE0)
+      | (((((target as isize - pos as isize) / 4) as u32) & 0x7_FFFF) << 5);
+    s.copy_from_slice(&w.to_le_bytes()); } }
+fn emit_arm_pipe_start(
+  e: &mut ArmEmit, so: usize, plans: &[PipePlan], dv: u64, max_blocks: usize,
+) -> Res<()> {
+  let arm_bl = |e: &mut ArmEmit, to: usize, lnk: bool| {
+    let w = arm_b_word(e.code.len(), to, lnk); e.put(w); };
+  let j_main = e.m64(19, dv, true).code.len();
+  let exit_off = e.put(0x1400_0000).code.len();
+  let io_off = e.puts(&[0xD280_0BC8, 0xD400_0001, 0xD420_0000]).code.len();
+  let main_top = e.puts(&[
+    0xB400_0142, arm64_rrr(0xAA00_0000, 10, 0, 31, 0), 0xD400_0001, arm64_imm12(0xB100_0000, 4, 0, 31),
+    0x5400_0000 | (((-3i32 as u32) & 0x7_FFFF) << 5), arm64_imm12(0xF100_0000, 0, 0, 31), 0x5400_008D,
+    arm64_rrr(0x8B00_0000, 0, 0, 1, 1), arm64_rrr(0xCB00_0000, 0, 0, 2, 2),
+    0xB500_0002 | (((-8i32 as u32) & 0x7_FFFF) << 5), 0xD65F_03C0]).code.len();
+  if let Some(s) = e.code.get_mut(j_main..j_main + 4) {
+    s.copy_from_slice(&arm_b_word(j_main, main_top, false).to_le_bytes());
+  }
+  e.puts(&[0xD280_07E8, 0xD280_000A, arm64_rrr(0xAA00_0000, 19, 0, 31, 1), 0xD280_0102]);
+  arm_bl(e, io_off, true);
+  let (j_hdr_ok, j_e1a) = (e.code.len(), e.put(0xB400_0002).code.len());
+  let j_e1b = e.put(0xB500_0000).put(arm64_imm12(0xF100_0000, 8, 2, 31)).code.len();
+  e.put(0x5400_0001).put(0xD280_0000);
+  arm_bl(e, exit_off, false);
+  let err1 = e.code.len();
+  arm_patch19(&mut e.code, j_e1a, err1); arm_patch19(&mut e.code, j_e1b, err1);
+  e.put(0xD280_0020);
+  arm_bl(e, exit_off, false);
+  let hdr_ok = e.code.len();
+  arm_patch19(&mut e.code, j_hdr_ok, hdr_ok);
+  e.ldst(ElemTy::U32, 21, 19, 0, false).ldst(ElemTy::U32, 20, 19, 1, false);
+  let j_b_oob = e.m64(22, max_blocks as u64, true).put(arm64_rrr(0xEB00_0000, 22, 0, 20, 31)).code.len();
+  let j_o_oob = e.put(0x5400_0008).m64(22, plans.len() as u64, true)
+    .put(arm64_rrr(0xEB00_0000, 22, 0, 21, 31)).code.len();
+  let cbz_off = (main_top as isize - e.put(0x5400_0002).code.len() as isize) / 4;
+  let cbz_z = 0xB400_0014 | (((cbz_off as u32) & 0x7_FFFF) << 5);
+  e.put(cbz_z);
+  let emit_io = |e: &mut ArmEmit, bufs: &[(u64, usize, BufAccess)], want: BufAccess, pair: [u32; 2]| {
+    for &(off, bb, acc) in bufs { if acc == want {
+      e.puts(&pair).m64(1, dv.saturating_add(off), true).m64(22, bb as u64, true)
+        .put(arm64_rrr(0x9B00_0000, 22, 0x7C00, 20, 2));
+      arm_bl(e, io_off, true);
+      let j_er = e.code.len();
+      e.put(0xB500_0002);
+      arm_patch19(&mut e.code, j_er, err1);
+    } } };
+  for (idx, (boff, bufs)) in plans.iter().enumerate() {
+    if bufs.len() > 7 { return Err(berr("aarch64 pipe arg overflow")) }
+    let j_next = e.m64(22, idx as u64, true).put(arm64_rrr(0xEB00_0000, 22, 0, 21, 31)).code.len();
+    e.put(0x5400_0001);
+    emit_io(e, bufs, BufAccess::ReadOnly, [0xD280_07E8, 0xD280_000A]);
+    for (bi, &(off, _, _)) in bufs.iter().enumerate() { e.m64(bi as u8, dv.saturating_add(off), true); }
+    let wb = arm_b_word(so + e.mv(bufs.len() as u8, 20).code.len(), *boff as usize, true);
+    e.put(wb);
+    emit_io(e, bufs, BufAccess::MutNoAlias, [0xD280_0808, 0xD280_002A]);
+    arm_bl(e, main_top, false);
+    let nxt = e.code.len();
+    arm_patch19(&mut e.code, j_next, nxt); }
+  let err2 = e.code.len();
+  arm_patch19(&mut e.code, j_b_oob, err2); arm_patch19(&mut e.code, j_o_oob, err2);
+  e.put(0xD280_0040);
+  arm_bl(e, exit_off, false);
+  Ok(()) }
+pub fn compile_pipe_elf_exec_many(kernels: &[(&Kernel, RegBudget)], isa: TargetIsa, pf_bytes: usize) -> Res<PipeExec> {
+  if kernels.is_empty() { return Err(berr("pipe exec requires >= 1 kernel")) }
+  let (mut code, mut syms, mut plans, mut insns, mut zero_spills) = (Vec::new(), Vec::new(), Vec::new(), 0, true);
+  let (mut ksyms, mut bsyms, mut max_bss) = (Vec::new(), Vec::new(), 64usize);
+  for &(k, b) in kernels {
+    pad_code16(&mut code, isa);
+    let base = code.len() as u64;
+    let (low, ra, (cb, ksym, _, ki), _) = lower_kernel_code_opts(k, b, isa, true, false, pf_bytes, false)?;
+    zero_spills &= ra.spills == 0; insns += ki;
+    let boff = base + ksym.get(1).ok_or_else(|| berr("missing batch symbol"))?.offset;
+    ksyms.push(ksym[0].name.clone()); bsyms.push(ksym[1].name.clone());
+    for s in ksym { syms.push(ElfSymbol { name: s.name, offset: base + s.offset, size: s.size }); }
+    code.extend_from_slice(&cb);
+    let (mut off, mut bufs) = (64usize, Vec::with_capacity(low.bufs.len()));
+    for bd in &low.bufs {
+      if matches!(bd.access, BufAccess::LookupTable(_)) { return Err(berr("pipe exec forbids LookupTable")) }
+      off = off.div_ceil(64).saturating_mul(64);
+      bufs.push((off as u64, bd.block_bytes(), bd.access));
+      off = off.saturating_add(PIPE_MAX_BLOCKS.saturating_mul(bd.block_bytes())); }
+    max_bss = max_bss.max(off.div_ceil(64).saturating_mul(64));
+    plans.push((boff, bufs)); }
+  let (code_bytes, elf_bytes, _, direct_insns, entry_vaddr, data_vaddr) = finish_elf_exec(
+    isa, code, syms, insns, &[0u8; 8], max_bss.saturating_sub(8), |so, va| match isa {
+      TargetIsa::X86_64 => {
+        let mut e = X86Emit::default();
+        emit_x86_pipe_start(&mut e, so, &plans, va, PIPE_MAX_BLOCKS)?;
+        Ok((e.code, e.insns)) }
+      TargetIsa::Aarch64 => {
+        let mut e = ArmEmit::default();
+        emit_arm_pipe_start(&mut e, so, &plans, va, PIPE_MAX_BLOCKS)?;
+        Ok((e.code, e.insns)) } })?;
+  Ok(PipeExec { isa, kernel_syms: ksyms, batch_syms: bsyms, entry_sym: "_start".into(), entry_vaddr, data_vaddr,
+    bss_bytes: max_bss, max_blocks: PIPE_MAX_BLOCKS, code_bytes, elf_bytes, direct_insns, zero_spills }) }
+pub fn compile_pipe_elf_exec(k: &Kernel, b: RegBudget, isa: TargetIsa) -> Res<PipeExec> {
+  compile_pipe_elf_exec_many(&[(k, b)], isa, 256) }
+pub fn compile_standalone_elf_exec_with_pf(
+  k: &Kernel, b: RegBudget, isa: TargetIsa, inp: &[&[i64]], pf_bytes: usize,
+) -> Res<StandaloneExec> {
+  let (low, ra, (code, syms, _, insns), vector_mode) = lower_kernel_code_opts(k, b, isa, true, false, pf_bytes, false)?;
+  let (data, boffs, blocks, pout) = pack_exec_data(&low, inp)?;
+  let boff = syms.get(1).ok_or_else(|| berr("missing batch symbol"))?.offset;
+  let (code_bytes, elf_bytes, syms, direct_insns, entry_vaddr, data_vaddr) = finish_elf_exec(
+    isa, code, syms, insns, &data, 0, |so, va| match isa {
+      TargetIsa::X86_64 => emit_x86_start(so, boff, va, &boffs, blocks, pout),
+      TargetIsa::Aarch64 => emit_arm_start(so, boff, va, &boffs, blocks, pout),
+    })?;
   Ok(StandaloneExec { isa, vector_mode, kernel_sym: syms[0].name.clone(), batch_sym: syms[1].name.clone(),
     entry_sym: "_start".into(), entry_vaddr, data_vaddr, code_bytes, elf_bytes, direct_insns, shim_glue_insns: 0,
     direct_share_pct: 100, zero_spills: ra.spills == 0, blocks, output_bytes: pout.map_or(0, |(_, n)| n) }) }
 pub fn compile_standalone_elf_exec(k: &Kernel, b: RegBudget, isa: TargetIsa, inp: &[&[i64]]) -> Res<StandaloneExec> {
   compile_standalone_elf_exec_with_pf(k, b, isa, inp, 256) }
-pub fn compile_bench_elf_exec_with_pf(k: &Kernel, b: RegBudget, inp: &[&[i64]], l1_tile_bytes: usize,
-  warmup_iters: usize, bench_iters: usize, pf_bytes: usize) -> Res<BenchExec> {
+fn compile_bench_elf_exec_opts(k: &Kernel, b: RegBudget, inp: &[&[i64]], l1_tile_bytes: usize,
+  warmup_iters: usize, bench_iters: usize, pf_bytes: usize, prefer_avx512: bool) -> Res<BenchExec> {
   if bench_iters == 0 { return Err(berr("bench_iters must be > 0")); }
   let isa = TargetIsa::X86_64;
-  let (low, ra, (mut code_bytes, mut syms, _, mut direct_insns), vector_mode) = lower_kernel_code_opts(k, b, isa, true, false, pf_bytes)?;
+  let (low, ra, (code, syms, _, insns), vector_mode) =
+    lower_kernel_code_opts(k, b, isa, true, false, pf_bytes, prefer_avx512)?;
   let (data, boffs, blocks, pout) = pack_exec_data(&low, inp)?;
   let bytes_per_block: usize = low.bufs.iter()
     .filter(|bd| !matches!(bd.access, BufAccess::LookupTable(_)))
     .map(|bd| bd.block_bytes())
     .sum();
-  while code_bytes.len() % 16 != 0 { code_bytes.push(0x90) }
-  let (boff, soff) = (syms.get(1).ok_or_else(|| berr("missing batch symbol"))?.offset, code_bytes.len());
-  let emit_st = |va: u64| emit_x86_bench_start(soff, boff, va, &boffs, blocks, pout, warmup_iters, bench_iters);
-  let (p1, _) = emit_st(0)?;
-  let data_vaddr = elf64_exec_data_vaddr(soff + p1.len());
-  let (sb, si) = emit_st(data_vaddr)?;
-  if sb.len() != p1.len() { return Err(berr("bench _start length invariance violated")) }
-  code_bytes.extend_from_slice(&sb);
-  direct_insns += si;
-  syms.push(ElfSymbol { name: String::from("_start"), offset: soff as u64, size: sb.len() as u64 });
-  let elf_bytes = emit_elf64_executable(isa, &code_bytes, soff as u64, &data, 0, &syms)?;
-  let (sum, entry_vaddr) = (verify_elf64_executable(&elf_bytes)?, ELF_EXEC_TEXT_VADDR + soff as u64);
-  if sum.machine != isa.e_machine() || !sum.has_nonexec_gnu_stack || sum.symbols.len() != 3
-    || sum.entry_vaddr != entry_vaddr || sum.data_vaddr != data_vaddr {
-    return Err(berr("elf64 bench exec airlock verification mismatch")) }
+  let boff = syms.get(1).ok_or_else(|| berr("missing batch symbol"))?.offset;
+  let (code_bytes, elf_bytes, syms, direct_insns, entry_vaddr, data_vaddr) = finish_elf_exec(
+    isa, code, syms, insns, &data, 0, |so, va| {
+      emit_x86_bench_start(so, boff, va, &boffs, blocks, pout, (warmup_iters, bench_iters))
+    },
+  )?;
   let exec = StandaloneExec { isa, vector_mode, kernel_sym: syms[0].name.clone(), batch_sym: syms[1].name.clone(),
     entry_sym: "_start".into(), entry_vaddr, data_vaddr, code_bytes, elf_bytes, direct_insns, shim_glue_insns: 0,
     direct_share_pct: 100, zero_spills: ra.spills == 0, blocks, output_bytes: pout.map_or(0, |(_, n)| n) };
@@ -1293,11 +1947,17 @@ pub fn compile_bench_elf_exec_with_pf(k: &Kernel, b: RegBudget, inp: &[&[i64]], 
     total_blocks: (bench_iters as u64).saturating_mul(blocks as u64),
     bytes_per_block, l1_tile_bytes, pf_bytes,
   }) }
+pub fn compile_bench_elf_exec_with_pf(k: &Kernel, b: RegBudget, inp: &[&[i64]], l1_tile_bytes: usize,
+  warmup_iters: usize, bench_iters: usize, pf_bytes: usize) -> Res<BenchExec> {
+  compile_bench_elf_exec_opts(k, b, inp, l1_tile_bytes, warmup_iters, bench_iters, pf_bytes, false) }
 pub fn compile_bench_elf_exec(k: &Kernel, b: RegBudget, inp: &[&[i64]], l1_tile_bytes: usize,
   warmup_iters: usize, bench_iters: usize) -> Res<BenchExec> {
   compile_bench_elf_exec_with_pf(k, b, inp, l1_tile_bytes, warmup_iters, bench_iters, 256) }
 pub fn compile_bench_elf_exec_for_profile(k: &Kernel, profile: &CpuProfile, inp: &[&[i64]], tile_bytes: usize,
   warmup_iters: usize, bench_iters: usize) -> Res<BenchExec> {
-  compile_bench_elf_exec_with_pf(k, profile.reg_budget(), inp, tile_bytes, warmup_iters, bench_iters, profile.prefetch_distance_bytes()) }
+  compile_bench_elf_exec_opts(
+    k, profile.reg_budget(), inp, tile_bytes, warmup_iters, bench_iters,
+    profile.prefetch_distance_bytes(), is_avx512_profile(profile),
+  ) }
 pub fn compile_rust_to_elf_exec(src: &str, b: RegBudget, isa: TargetIsa, inp: &[&[i64]]) -> Res<StandaloneExec> {
   compile_standalone_elf_exec(&parse_rust_kernel(src)?, b, isa, inp) }

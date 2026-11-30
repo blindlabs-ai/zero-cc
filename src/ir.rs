@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 pub const LANES: usize = 8;
 pub const AVX512_F32_LANES: usize = 16;
+pub const AVX2_U8_LANES: usize = 32;
+pub const AVX512_U16_LANES: usize = 32;
+pub const AVX512_U8_LANES: usize = 64;
 pub type NodeId = usize;
 pub type IrOp = Op<NodeId>;
 define_errors! { CompileError,
@@ -53,7 +56,14 @@ impl ElemTy {
     pub const fn scale_shift(self) -> u8 { self.meta().2 }
     pub const fn bytes(self) -> u8 { 1u8 << self.scale_shift() }
     pub const fn is_float(self) -> bool { matches!(self, Self::F32) }
-    pub const fn max_lanes(self) -> usize { if self.is_float() { AVX512_F32_LANES } else { LANES } }
+    pub const fn max_lanes(self) -> usize {
+        match self {
+            Self::U8 => AVX512_U8_LANES,
+            Self::U16 | Self::I16 => AVX512_U16_LANES,
+            Self::U32 | Self::I32 | Self::F32 => AVX512_F32_LANES,
+            Self::U64 | Self::I64 => LANES,
+        }
+    }
     pub const fn rust_name(self) -> &'static str { self.meta().1 }
     pub fn from_rust_name(name: &str) -> Option<Self> { Self::ALL.iter().find(|t| t.1 == name).map(|t| t.0) }
     pub const fn natural_domain(self) -> Domain { Domain { lo: self.meta().3, hi: self.meta().4, modulus: 1, rem: 0 } }
@@ -68,7 +78,7 @@ impl ElemTy {
     pub fn push_le_elem(self, o: &mut Vec<u8>, v: i64) { o.extend_from_slice(&v.to_le_bytes()[..self.bytes().into()]); }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum BufAccess { ReadOnly, MutNoAlias, LookupTable(usize) }
-#[derive(Clone, Debug, PartialEq, Eq)] pub struct BufDecl {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct BufDecl {
     pub id: u8, pub name: String, pub access: BufAccess, pub domain: Domain, pub elem_ty: ElemTy, pub lanes: u8 }
 impl BufDecl { pub const fn block_bytes(&self) -> usize { (self.elem_ty.bytes() as usize) * (self.lanes as usize) } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -129,9 +139,11 @@ impl Domain {
         if lo > hi { return None; }
         let (m1, m2) = (i128::from(self.modulus.max(1)), i128::from(other.modulus.max(1)));
         let (r1, r2) = (i128::from(self.rem).rem_euclid(m1), i128::from(other.rem).rem_euclid(m2));
-        let ((g, u), diff) = (ext_gcd_step(m1, m2, 1, 0), r2 - r1);
+        let ((g_raw, u), diff) = (ext_gcd_step(m1, m2, 1, 0), r2 - r1);
+        let g = g_raw.max(1);
         if diff.rem_euclid(g) != 0 { return None; }
-        let (m2_g, lcm) = (m2 / g, m1.saturating_mul(m2 / g));
+        let m2_g = (m2 / g).max(1);
+        let lcm = m1.saturating_mul(m2_g).max(1);
         let (modulus, rem) = if lcm <= i128::from(i64::MAX) {
             let k = ((diff / g).rem_euclid(m2_g) * u.rem_euclid(m2_g)).rem_euclid(m2_g);
             (lcm as i64, (r1 + m1 * k).rem_euclid(lcm) as i64)
@@ -194,7 +206,12 @@ impl Domain {
     }
     pub fn eval_div(self, rhs: Self) -> Self {
         if self.is_empty() || rhs.is_empty() { Self::empty() }
-        else { rhs.is_const().filter(|&d| d > 0).map_or(Self::top(), |d| Self::range(self.lo / d, self.hi / d)) }}
+        else if let Some(d) = rhs.is_const().filter(|&d| d > 0) { Self::range(self.lo / d, self.hi / d) }
+        else if self.is_nonneg() && rhs.is_nonneg() && rhs.hi >= 1 {
+            let (dhi, dlo) = (rhs.hi, rhs.lo);
+            Self::range(self.lo / dhi.max(1), self.hi / dlo.max(1))
+        }
+        else { Self::top() }}
     pub fn eval_rem(self, rhs: Self) -> Self {
         if self.is_empty() || rhs.is_empty() { Self::empty() }
         else if let Some(d) = rhs.is_const().filter(|&d| d > 0) {
@@ -251,6 +268,10 @@ impl Domain {
             if is_shr { self.eval_ushr(sh) } else { self.eval_shl(sh) }
         } else if is_shr && self.is_nonneg() { Self::range(0, self.hi) }
         else if is_shr && rhs.lo >= 1 && rhs.hi <= 63 { Self::range(0, (u64::MAX >> (rhs.lo as u32)) as i64) }
+        else if !is_shr && self.is_nonneg() && rhs.lo >= 0 && rhs.hi <= 62 {
+            let hi = i128::from(self.hi) << (rhs.hi as u32);
+            if hi <= i128::from(i64::MAX) { Self::range(self.lo << (rhs.lo as u32), hi as i64) } else { Self::top() }
+        }
         else { Self::top() }}
     pub fn eval_shl_var(self, rhs: Self) -> Self { self.eval_shift_var(rhs, false) }
     pub fn eval_shr_var_u(self, rhs: Self) -> Self { self.eval_shift_var(rhs, true) }
@@ -341,7 +362,12 @@ impl<Id: Copy> Op<Id> {
             else if let Some(c) = da.is_const() {
                 Domain::exact(i64::from(if pop { (c as u64).count_ones() } else { (c as u64).trailing_zeros() }))
             } else {
-                Domain::range(0, if pop && da.fits_u32() { 32 } else if !pop && !da.contains(0) { 63 } else { 64 }) }
+                let hi = if pop && da.fits_u32() { 32 }
+                    else if !pop && da.lo >= (1i64 << 16) && da.hi < (1i64 << 17) { 16 }
+                    else if !pop && da.lo >= (1i64 << 32) && da.hi < (1i64 << 33) { 32 }
+                    else if !pop && !da.contains(0) { 63 }
+                    else { 64 };
+                Domain::range(0, hi) }
         }
         Self::Cmp(k, a, b) => if a == b {
             Domain::exact(i64::from(matches!(k, CmpKind::Eq | CmpKind::Le | CmpKind::Ge | CmpKind::Ule | CmpKind::Uge)))
@@ -373,7 +399,7 @@ impl<Id: Copy> Op<Id> {
         Self::FDiv(..) | Self::FSqrt(_) => (12, 1),
     }}
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct OutputWrite { pub buf: u8, pub lane: u8, pub val: NodeId }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct OutputWrite { pub buf: u8, pub lane: u8, pub val: NodeId }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct KernelCost {
     pub total_latency: u64, pub total_nodes: usize, pub bounds_checks: usize, pub divs_rems: usize, pub mem_ops: usize }
 #[derive(Clone, Debug, Default)] pub struct Kernel {
@@ -443,9 +469,11 @@ impl Kernel {
         }
         doms
     }
-    pub fn cost(&self) -> KernelCost {
-        let (doms, mut c) = (self.infer_domains(), KernelCost { total_nodes: self.nodes.len(), ..Default::default() });
-        for &op in &self.nodes {
+    fn cost_filtered(&self, include: impl Fn(usize) -> bool) -> KernelCost {
+        let (doms, mut c) = (self.infer_domains(), KernelCost::default());
+        for (id, &op) in self.nodes.iter().enumerate() {
+            if !include(id) { continue; }
+            c.total_nodes += 1;
             let (lat, reg) = op.hw_cost(|i| doms.get(i).copied().unwrap_or_else(Domain::top),
                 |i| matches!(self.nodes.get(i), Some(Op::MemInit)));
             c.total_latency += lat + reg;
@@ -458,86 +486,110 @@ impl Kernel {
         }
         c
     }
-    pub fn eval(&self, inputs: &[&[i64]]) -> Result<Vec<[i64; LANES]>, CompileError> {
+    pub fn cost(&self) -> KernelCost { self.cost_filtered(|_| true) }
+    pub fn live_cost(&self) -> KernelCost {
+        let mut reach = vec![false; self.nodes.len()];
+        let mut stack: Vec<usize> = self.outputs.iter().map(|o| o.val).collect();
+        while let Some(u) = stack.pop() {
+            if reach.get(u).copied().unwrap_or(true) { continue; }
+            reach[u] = true;
+            if let Some((kids, cnt)) = self.nodes.get(u).map(|o| o.children()) {
+                stack.extend_from_slice(&kids[..cnt]);
+            }
+        }
+        self.cost_filtered(|id| reach.get(id).copied().unwrap_or(false))
+    }
+    fn init_eval_buf(decl: &BufDecl, inp: &[i64]) -> Result<Vec<i64>, CompileError> {
+        let (is_lut, need) = match decl.access {
+            BufAccess::LookupTable(n) => (true, n),
+            _ => (false, usize::from(decl.lanes)),
+        };
+        if inp.len() < need {
+            return Err(CompileError::OutOfBounds { idx: inp.len() as i64, limit: need as i64 });
+        }
+        let mut arr = vec![0i64; if is_lut { LANES } else { need.max(LANES) }];
+        if !is_lut {
+            for (sl, &v) in arr.iter_mut().zip(inp.iter()).take(need) { *sl = decl.elem_ty.cast_i64(v); }
+        }
+        Ok(arr)
+    }
+    fn eval_lane_op(
+        &self, op: Op<NodeId>, inputs: &[&[i64]], init_mem: &[Vec<i64>],
+        vals: &[i64], mems: &mut Vec<Vec<Vec<i64>>>, mslot: &[usize],
+    ) -> Result<(usize, i64), CompileError> {
+        let (v, ms) = (|i| vals.get(i).copied().unwrap_or(0), |i| mslot.get(i).copied().unwrap_or(0));
+        let val = match op {
+            Op::MemInit => { mems.push(init_mem.to_vec()); 0 }
+            Op::Const(c) => c,
+            Op::Load { mem, buf, lane } => mems.get(ms(mem))
+                .and_then(|m| m.get(buf as usize)).and_then(|a| a.get(lane as usize)).copied().unwrap_or(0),
+            Op::Store { mem, buf, lane, val } => {
+                let mut n = mems.get(ms(mem)).cloned().unwrap_or_default();
+                let et = self.bufs.get(buf as usize).map_or(ElemTy::I64, |b| b.elem_ty);
+                if let Some(s) = n.get_mut(buf as usize).and_then(|a| a.get_mut(lane as usize)) {
+                    *s = et.cast_i64(v(val)); }
+                mems.push(n); 0 }
+            Op::LoadLut { buf, idx } => {
+                let b = self.bufs.get(buf as usize).ok_or(CompileError::InvalidBuffer(buf))?;
+                let (lim, iv) = (if let BufAccess::LookupTable(n) = b.access { n as i64 } else { 0 }, v(idx));
+                if iv < 0 || iv >= lim { return Err(CompileError::OutOfBounds { idx: iv, limit: lim }); }
+                let raw = inputs.get(buf as usize)
+                    .and_then(|s| s.get(iv as usize)).copied().unwrap_or(0);
+                b.elem_ty.cast_i64(raw) }
+            Op::BoundsCheck { idx, limit } => { let iv = v(idx);
+                if iv < 0 || iv >= limit { return Err(CompileError::OutOfBounds { idx: iv, limit }); } iv }
+            Op::Add(a, b) => v(a).wrapping_add(v(b)), Op::Sub(a, b) => v(a).wrapping_sub(v(b)),
+            Op::Mul(a, b) => v(a).wrapping_mul(v(b)),
+            Op::Div(a, b) => checked_div_rem(v(a), v(b), false)?,
+            Op::Rem(a, b) => checked_div_rem(v(a), v(b), true)?,
+            Op::Shl(a, s) => v(a).wrapping_shl(u32::from(s)),
+            Op::Shr(a, s) => v(a).wrapping_shr(u32::from(s)),
+            Op::Ushr(a, s) => ((v(a) as u64).wrapping_shr(u32::from(s))) as i64,
+            Op::ShlVar(a, b) => ((v(a) as u64).wrapping_shl((v(b) as u32) & 63)) as i64,
+            Op::ShrVarU(a, b) => ((v(a) as u64).wrapping_shr((v(b) as u32) & 63)) as i64,
+            Op::BitAnd(a, b) => v(a) & v(b), Op::BitOr(a, b) => v(a) | v(b), Op::BitXor(a, b) => v(a) ^ v(b),
+            Op::Popcnt(a) => i64::from((v(a) as u64).count_ones()),
+            Op::Tzcnt(a) => i64::from((v(a) as u64).trailing_zeros()),
+            Op::Cmp(k, a, b) => i64::from(k.eval(v(a), v(b))),
+            Op::Select { cond, t_val, f_val } => if v(cond) != 0 { v(t_val) } else { v(f_val) },
+            Op::FConst(bits) => i64::from(bits),
+            Op::FAdd(a, b) => {
+                i64::from((f32::from_bits(v(a) as u32) + f32::from_bits(v(b) as u32)).to_bits()) }
+            Op::FSub(a, b) => {
+                i64::from((f32::from_bits(v(a) as u32) - f32::from_bits(v(b) as u32)).to_bits()) }
+            Op::FMul(a, b) => {
+                i64::from((f32::from_bits(v(a) as u32) * f32::from_bits(v(b) as u32)).to_bits()) }
+            Op::FDiv(a, b) => {
+                i64::from((f32::from_bits(v(a) as u32) / f32::from_bits(v(b) as u32)).to_bits()) }
+            Op::FFma(a, b, c) => i64::from(f32::from_bits(v(a) as u32)
+                .mul_add(f32::from_bits(v(b) as u32), f32::from_bits(v(c) as u32)).to_bits()),
+            Op::FMax(a, b) => { let (fa, fb) = (f32::from_bits(v(a) as u32), f32::from_bits(v(b) as u32));
+                i64::from((if fa > fb { fa } else { fb }).to_bits()) }
+            Op::FMin(a, b) => { let (fa, fb) = (f32::from_bits(v(a) as u32), f32::from_bits(v(b) as u32));
+                i64::from((if fa < fb { fa } else { fb }).to_bits()) }
+            Op::FSqrt(a) => i64::from(f32::from_bits(v(a) as u32).sqrt().to_bits()),
+            Op::FNeg(a) => i64::from((-f32::from_bits(v(a) as u32)).to_bits()),
+            Op::FAbs(a) => i64::from(f32::from_bits(v(a) as u32).abs().to_bits()),
+            Op::FCmp(k, a, b) => { let (fa, fb) = (f32::from_bits(v(a) as u32), f32::from_bits(v(b) as u32));
+                i64::from(match k {
+                    CmpKind::Eq => fa == fb, CmpKind::Ne => fa != fb,
+                    CmpKind::Lt | CmpKind::Ult => fa < fb, CmpKind::Le | CmpKind::Ule => fa <= fb,
+                    CmpKind::Gt | CmpKind::Ugt => fa > fb, CmpKind::Ge | CmpKind::Uge => fa >= fb,
+                }) }
+        };
+        let slot = if matches!(op, Op::MemInit | Op::Store { .. }) { mems.len() - 1 } else { 0 };
+        Ok((slot, val))
+    }
+    pub fn eval_lanes(&self, inputs: &[&[i64]]) -> Result<Vec<Vec<i64>>, CompileError> {
         self.validate()?;
         if inputs.len() != self.bufs.len() { return Err(CompileError::InvalidBuffer(inputs.len() as u8)); }
         let mut init_mem = Vec::with_capacity(self.bufs.len());
         for (decl, &inp) in self.bufs.iter().zip(inputs.iter()) {
-            let need = if let BufAccess::LookupTable(n) = decl.access { n } else { usize::from(decl.lanes) };
-            if inp.len() < need { return Err(CompileError::OutOfBounds { idx: inp.len() as i64, limit: need as i64 }); }
-            let mut arr = [0i64; LANES];
-            if !matches!(decl.access, BufAccess::LookupTable(_)) {
-                for (sl, &v) in arr.iter_mut().zip(inp.iter()).take(need) { *sl = decl.elem_ty.cast_i64(v); }}
-            init_mem.push(arr);
+            init_mem.push(Self::init_eval_buf(decl, inp)?);
         }
         let (mut vals, mut mems, mut mslot) = (Vec::new(), Vec::new(), Vec::new());
         for &op in &self.nodes {
-            let (v, ms) = (|i| vals.get(i).copied().unwrap_or(0), |i| mslot.get(i).copied().unwrap_or(0));
-            let (mut slot, val) = (0usize, match op {
-                Op::MemInit => { mems.push(init_mem.clone());
-                    0 }
-                Op::Const(c) => c,
-                Op::Load { mem, buf, lane } => mems.get(ms(mem))
-                    .and_then(|m| m.get(buf as usize)).and_then(|a| a.get(lane as usize)).copied().unwrap_or(0),
-                Op::Store { mem, buf, lane, val } => {
-                    let mut n = mems.get(ms(mem)).cloned().unwrap_or_default();
-                    let et = self.bufs.get(buf as usize).map_or(ElemTy::I64, |b| b.elem_ty);
-                    if let Some(s) = n.get_mut(buf as usize).and_then(|a| a.get_mut(lane as usize)) {
-                        *s = et.cast_i64(v(val)); }
-                    mems.push(n);
-                    0
-                }
-                Op::LoadLut { buf, idx } => {
-                    let b = self.bufs.get(buf as usize).ok_or(CompileError::InvalidBuffer(buf))?;
-                    let (lim, iv) = (if let BufAccess::LookupTable(n) = b.access { n as i64 } else { 0 }, v(idx));
-                    if iv < 0 || iv >= lim { return Err(CompileError::OutOfBounds { idx: iv, limit: lim }); }
-                    b.elem_ty.cast_i64(inputs.get(buf as usize).and_then(|s| s.get(iv as usize)).copied().unwrap_or(0))
-                }
-                Op::BoundsCheck { idx, limit } => { let iv = v(idx);
-                    if iv < 0 || iv >= limit { return Err(CompileError::OutOfBounds { idx: iv, limit }); }
-                    iv }
-                Op::Add(a, b) => v(a).wrapping_add(v(b)),
-                Op::Sub(a, b) => v(a).wrapping_sub(v(b)),
-                Op::Mul(a, b) => v(a).wrapping_mul(v(b)),
-                Op::Div(a, b) => checked_div_rem(v(a), v(b), false)?,
-                Op::Rem(a, b) => checked_div_rem(v(a), v(b), true)?,
-                Op::Shl(a, s) => v(a).wrapping_shl(u32::from(s)),
-                Op::Shr(a, s) => v(a).wrapping_shr(u32::from(s)),
-                Op::Ushr(a, s) => ((v(a) as u64).wrapping_shr(u32::from(s))) as i64,
-                Op::ShlVar(a, b) => ((v(a) as u64).wrapping_shl((v(b) as u32) & 63)) as i64,
-                Op::ShrVarU(a, b) => ((v(a) as u64).wrapping_shr((v(b) as u32) & 63)) as i64,
-                Op::BitAnd(a, b) => v(a) & v(b),
-                Op::BitOr(a, b) => v(a) | v(b),
-                Op::BitXor(a, b) => v(a) ^ v(b),
-                Op::Popcnt(a) => i64::from((v(a) as u64).count_ones()),
-                Op::Tzcnt(a) => i64::from((v(a) as u64).trailing_zeros()),
-                Op::Cmp(k, a, b) => i64::from(k.eval(v(a), v(b))),
-                Op::Select { cond, t_val, f_val } => if v(cond) != 0 { v(t_val) } else { v(f_val) },
-                Op::FConst(bits) => i64::from(bits),
-                Op::FAdd(a, b) => i64::from((f32::from_bits(v(a) as u32) + f32::from_bits(v(b) as u32)).to_bits()),
-                Op::FSub(a, b) => i64::from((f32::from_bits(v(a) as u32) - f32::from_bits(v(b) as u32)).to_bits()),
-                Op::FMul(a, b) => i64::from((f32::from_bits(v(a) as u32) * f32::from_bits(v(b) as u32)).to_bits()),
-                Op::FDiv(a, b) => i64::from((f32::from_bits(v(a) as u32) / f32::from_bits(v(b) as u32)).to_bits()),
-                Op::FFma(a, b, c) => i64::from(f32::from_bits(v(a) as u32)
-                    .mul_add(f32::from_bits(v(b) as u32), f32::from_bits(v(c) as u32)).to_bits()),
-                Op::FMax(a, b) => {
-                    let (fa, fb) = (f32::from_bits(v(a) as u32), f32::from_bits(v(b) as u32));
-                    i64::from((if fa > fb { fa } else { fb }).to_bits()) }
-                Op::FMin(a, b) => {
-                    let (fa, fb) = (f32::from_bits(v(a) as u32), f32::from_bits(v(b) as u32));
-                    i64::from((if fa < fb { fa } else { fb }).to_bits()) }
-                Op::FSqrt(a) => i64::from(f32::from_bits(v(a) as u32).sqrt().to_bits()),
-                Op::FNeg(a) => i64::from((-f32::from_bits(v(a) as u32)).to_bits()),
-                Op::FAbs(a) => i64::from(f32::from_bits(v(a) as u32).abs().to_bits()),
-                Op::FCmp(k, a, b) => {
-                    let (fa, fb) = (f32::from_bits(v(a) as u32), f32::from_bits(v(b) as u32));
-                    i64::from(match k {
-                        CmpKind::Eq => fa == fb, CmpKind::Ne => fa != fb,
-                        CmpKind::Lt | CmpKind::Ult => fa < fb, CmpKind::Le | CmpKind::Ule => fa <= fb,
-                        CmpKind::Gt | CmpKind::Ugt => fa > fb, CmpKind::Ge | CmpKind::Uge => fa >= fb,
-                    }) }
-            });
-            if matches!(op, Op::MemInit | Op::Store { .. }) { slot = mems.len() - 1; }
+            let (slot, val) = self.eval_lane_op(op, inputs, &init_mem, &vals, &mut mems, &mslot)?;
             vals.push(val);
             mslot.push(slot);
         }
@@ -547,6 +599,54 @@ impl Kernel {
             if let Some(s) = out.get_mut(o.buf as usize).and_then(|a| a.get_mut(o.lane as usize)) {
                 *s = et.cast_i64(vals.get(o.val).copied().unwrap_or(0)); }}
         Ok(out)
+    }
+    pub fn eval(&self, inputs: &[&[i64]]) -> Result<Vec<[i64; LANES]>, CompileError> {
+        Ok(self.eval_lanes(inputs)?.into_iter().map(|v| {
+            let mut arr = [0i64; LANES];
+            for (d, &s) in arr.iter_mut().zip(v.iter()) { *d = s; }
+            arr
+        }).collect())
+    }
+    fn eval_f32_op(
+        op: Op<NodeId>, init_mem: &[Vec<u32>], vals: &[u32],
+        mems: &mut Vec<Vec<Vec<u32>>>, mslot: &[usize],
+    ) -> Result<(usize, u32), CompileError> {
+        let (v, ms) = (|i| vals.get(i).copied().unwrap_or(0), |i| mslot.get(i).copied().unwrap_or(0));
+        let val = match op {
+            Op::MemInit => { mems.push(init_mem.to_vec()); 0 }
+            Op::Const(c) => c as u32, Op::FConst(bits) => bits,
+            Op::Load { mem, buf, lane } => mems.get(ms(mem))
+                .and_then(|m| m.get(buf as usize)).and_then(|a| a.get(lane as usize)).copied().unwrap_or(0),
+            Op::Store { mem, buf, lane, val } => {
+                let mut n = mems.get(ms(mem)).cloned().unwrap_or_default();
+                if let Some(s) = n.get_mut(buf as usize).and_then(|a| a.get_mut(lane as usize)) {
+                    *s = v(val);
+                }
+                mems.push(n); 0 }
+            Op::FAdd(a, b) => (f32::from_bits(v(a)) + f32::from_bits(v(b))).to_bits(),
+            Op::FSub(a, b) => (f32::from_bits(v(a)) - f32::from_bits(v(b))).to_bits(),
+            Op::FMul(a, b) => (f32::from_bits(v(a)) * f32::from_bits(v(b))).to_bits(),
+            Op::FDiv(a, b) => (f32::from_bits(v(a)) / f32::from_bits(v(b))).to_bits(),
+            Op::FFma(a, b, c) => f32::from_bits(v(a))
+                .mul_add(f32::from_bits(v(b)), f32::from_bits(v(c))).to_bits(),
+            Op::FMax(a, b) => { let (fa, fb) = (f32::from_bits(v(a)), f32::from_bits(v(b)));
+                (if fa > fb { fa } else { fb }).to_bits() }
+            Op::FMin(a, b) => { let (fa, fb) = (f32::from_bits(v(a)), f32::from_bits(v(b)));
+                (if fa < fb { fa } else { fb }).to_bits() }
+            Op::FSqrt(a) => f32::from_bits(v(a)).sqrt().to_bits(),
+            Op::FNeg(a) => (-f32::from_bits(v(a))).to_bits(),
+            Op::FAbs(a) => f32::from_bits(v(a)).abs().to_bits(),
+            Op::FCmp(k, a, b) => { let (fa, fb) = (f32::from_bits(v(a)), f32::from_bits(v(b)));
+                u32::from(match k {
+                    CmpKind::Eq => fa == fb, CmpKind::Ne => fa != fb,
+                    CmpKind::Lt | CmpKind::Ult => fa < fb, CmpKind::Le | CmpKind::Ule => fa <= fb,
+                    CmpKind::Gt | CmpKind::Ugt => fa > fb, CmpKind::Ge | CmpKind::Uge => fa >= fb,
+                }) }
+            Op::Select { cond, t_val, f_val } => if v(cond) != 0 { v(t_val) } else { v(f_val) },
+            _ => return Err(CompileError::BackendError("non-f32 op in eval_f32".into())),
+        };
+        let slot = if matches!(op, Op::MemInit | Op::Store { .. }) { mems.len() - 1 } else { 0 };
+        Ok((slot, val))
     }
     pub fn eval_f32(&self, inputs: &[&[f32]]) -> Result<Vec<Vec<f32>>, CompileError> {
         self.validate()?;
@@ -559,41 +659,7 @@ impl Kernel {
         }
         let (mut vals, mut mems, mut mslot) = (Vec::<u32>::new(), Vec::new(), Vec::new());
         for &op in &self.nodes {
-            let (v, ms) = (|i| vals.get(i).copied().unwrap_or(0), |i| mslot.get(i).copied().unwrap_or(0));
-            let (mut slot, val) = (0usize, match op {
-                Op::MemInit => { mems.push(init_mem.clone());
-                    0 }
-                Op::Const(c) => c as u32,
-                Op::FConst(bits) => bits,
-                Op::Load { mem, buf, lane } => mems.get(ms(mem))
-                    .and_then(|m| m.get(buf as usize)).and_then(|a| a.get(lane as usize)).copied().unwrap_or(0),
-                Op::Store { mem, buf, lane, val } => {
-                    let mut n = mems.get(ms(mem)).cloned().unwrap_or_default();
-                    if let Some(s) = n.get_mut(buf as usize).and_then(|a| a.get_mut(lane as usize)) { *s = v(val); }
-                    mems.push(n);
-                    0 }
-                Op::FAdd(a, b) => (f32::from_bits(v(a)) + f32::from_bits(v(b))).to_bits(),
-                Op::FSub(a, b) => (f32::from_bits(v(a)) - f32::from_bits(v(b))).to_bits(),
-                Op::FMul(a, b) => (f32::from_bits(v(a)) * f32::from_bits(v(b))).to_bits(),
-                Op::FDiv(a, b) => (f32::from_bits(v(a)) / f32::from_bits(v(b))).to_bits(),
-                Op::FFma(a, b, c) => f32::from_bits(v(a)).mul_add(f32::from_bits(v(b)), f32::from_bits(v(c))).to_bits(),
-                Op::FMax(a, b) => { let (fa, fb) = (f32::from_bits(v(a)), f32::from_bits(v(b)));
-                    (if fa > fb { fa } else { fb }).to_bits() }
-                Op::FMin(a, b) => { let (fa, fb) = (f32::from_bits(v(a)), f32::from_bits(v(b)));
-                    (if fa < fb { fa } else { fb }).to_bits() }
-                Op::FSqrt(a) => f32::from_bits(v(a)).sqrt().to_bits(),
-                Op::FNeg(a) => (-f32::from_bits(v(a))).to_bits(),
-                Op::FAbs(a) => f32::from_bits(v(a)).abs().to_bits(),
-                Op::FCmp(k, a, b) => { let (fa, fb) = (f32::from_bits(v(a)), f32::from_bits(v(b)));
-                    u32::from(match k {
-                        CmpKind::Eq => fa == fb, CmpKind::Ne => fa != fb,
-                        CmpKind::Lt | CmpKind::Ult => fa < fb, CmpKind::Le | CmpKind::Ule => fa <= fb,
-                        CmpKind::Gt | CmpKind::Ugt => fa > fb, CmpKind::Ge | CmpKind::Uge => fa >= fb,
-                    }) }
-                Op::Select { cond, t_val, f_val } => if v(cond) != 0 { v(t_val) } else { v(f_val) },
-                _ => return Err(CompileError::BackendError("non-f32 op in eval_f32".into())),
-            });
-            if matches!(op, Op::MemInit | Op::Store { .. }) { slot = mems.len() - 1; }
+            let (slot, val) = Self::eval_f32_op(op, &init_mem, &vals, &mut mems, &mslot)?;
             vals.push(val);
             mslot.push(slot);
         }

@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use zero_cc::{
     bench_tile_blocks, build_bench_inputs, compile_bench_elf_exec, compile_bench_elf_exec_for_profile,
@@ -118,23 +121,42 @@ fn set_exec_mode(path: &Path) {
 #[cfg(not(unix))]
 fn set_exec_mode(_path: &Path) {}
 
-fn run_standalone_bytes(tag: &str, elf_bytes: &[u8]) -> Vec<u8> {
-    let p = std::env::temp_dir().join(format!("zero_cc_test_{tag}_{}", std::process::id()));
-    fs::write(&p, elf_bytes).expect("write elf");
+static TEST_ELF_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn write_and_exec_elf(tag: &str, elf_bytes: &[u8]) -> std::process::Output {
+    let seq = TEST_ELF_SEQ.fetch_add(1, Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("zero_cc_test_{tag}_{}_{seq}", std::process::id()));
+    {
+        let mut f = fs::File::create(&p).expect("create elf");
+        f.write_all(elf_bytes).expect("write elf");
+        f.sync_data().expect("sync elf");
+    }
     set_exec_mode(&p);
-    let out = Command::new(&p).output().expect("exec elf");
+    let mut last_err = None;
+    let mut out_opt = None;
+    for _ in 0..16 {
+        match Command::new(&p).output() {
+            Ok(o) => { out_opt = Some(o); break; }
+            Err(e) if e.raw_os_error() == Some(26) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => panic!("exec elf {tag}: {e:?}"),
+        }
+    }
     let _ = fs::remove_file(&p);
+    out_opt.unwrap_or_else(|| panic!("exec elf {tag} busy: {last_err:?}"))
+}
+
+fn run_standalone_bytes(tag: &str, elf_bytes: &[u8]) -> Vec<u8> {
+    let out = write_and_exec_elf(tag, elf_bytes);
     let expected_exit = i32::from(out.stdout.iter().fold(0u8, |a, &b| a.wrapping_add(b)) & 0x7F);
     assert_eq!(out.status.code(), Some(expected_exit), "exec {tag} exit mismatch: {:?}", out.status);
     out.stdout
 }
 
 fn run_bench_bytes(tag: &str, elf_bytes: &[u8]) -> Vec<u8> {
-    let p = std::env::temp_dir().join(format!("zero_cc_test_{tag}_{}", std::process::id()));
-    fs::write(&p, elf_bytes).expect("write elf");
-    set_exec_mode(&p);
-    let out = Command::new(&p).output().expect("exec elf");
-    let _ = fs::remove_file(&p);
+    let out = write_and_exec_elf(tag, elf_bytes);
     assert!(out.status.success(), "exec {tag} failed: {:?}", out.status);
     out.stdout
 }

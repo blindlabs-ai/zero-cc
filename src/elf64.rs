@@ -26,27 +26,44 @@ pub struct ElfReloc { pub offset: u64, pub sym_idx: u32, pub r_type: u32, pub ad
 pub const fn elf64_exec_data_vaddr(text_len: usize) -> u64 {
     ELF_EXEC_BASE + ((ELF_EXEC_TEXT_OFF + (text_len as u64) + (PG - 1)) & !(PG - 1)) }
 fn berr(msg: &str) -> CompileError { CompileError::BackendError(msg.into()) }
-fn push_le(out: &mut Vec<u8>, w: usize, xs: &[u64]) { for &x in xs { out.extend_from_slice(&x.to_le_bytes()[..w]); }}
+fn push_le(out: &mut Vec<u8>, w: usize, xs: &[u64]) {
+    for &x in xs { out.extend_from_slice(&x.to_le_bytes()[..w.min(8)]); }
+}
 fn pad_align(out: &mut Vec<u8>, a: usize) { out.resize(out.len().div_ceil(a).saturating_mul(a), 0); }
 fn add_str(tab: &mut Vec<u8>, s: &str) -> u32 {
     let off = tab.len() as u32;
     tab.extend(s.bytes().chain([0]));
     off }
-fn add_strs<const N: usize>(tab: &mut Vec<u8>, ss: [&str; N]) -> [u32; N] { ss.map(|s| add_str(tab, s)) }
 fn emit_sec(out: &mut Vec<u8>, align: usize, data: &[u8]) -> u64 {
     pad_align(out, align);
     let off = out.len() as u64;
     out.extend_from_slice(data);
     off }
 fn push_shdr(out: &mut Vec<u8>, u32s: [u32; 4], u64s: [u64; 6]) {
-    push_le(out, 4, &[u64::from(u32s[0]), u64::from(u32s[1])]);
-    push_le(out, 8, &u64s[..4]);
-    push_le(out, 4, &[u64::from(u32s[2]), u64::from(u32s[3])]);
-    push_le(out, 8, &u64s[4..]);
+    let mut b = [0u8; 64];
+    b[0..4].copy_from_slice(&u32s[0].to_le_bytes());
+    b[4..8].copy_from_slice(&u32s[1].to_le_bytes());
+    b[8..16].copy_from_slice(&u64s[0].to_le_bytes());
+    b[16..24].copy_from_slice(&u64s[1].to_le_bytes());
+    b[24..32].copy_from_slice(&u64s[2].to_le_bytes());
+    b[32..40].copy_from_slice(&u64s[3].to_le_bytes());
+    b[40..44].copy_from_slice(&u32s[2].to_le_bytes());
+    b[44..48].copy_from_slice(&u32s[3].to_le_bytes());
+    b[48..56].copy_from_slice(&u64s[4].to_le_bytes());
+    b[56..64].copy_from_slice(&u64s[5].to_le_bytes());
+    out.extend_from_slice(&b);
 }
 fn push_phdr(out: &mut Vec<u8>, hdr: [u32; 2], f: [u64; 5]) {
-    push_le(out, 4, &[u64::from(hdr[0]), u64::from(hdr[1])]);
-    push_le(out, 8, &[f[0], f[1], f[1], f[2], f[3], f[4]]);
+    let mut b = [0u8; 56];
+    b[0..4].copy_from_slice(&hdr[0].to_le_bytes());
+    b[4..8].copy_from_slice(&hdr[1].to_le_bytes());
+    b[8..16].copy_from_slice(&f[0].to_le_bytes());
+    b[16..24].copy_from_slice(&f[1].to_le_bytes());
+    b[24..32].copy_from_slice(&f[1].to_le_bytes());
+    b[32..40].copy_from_slice(&f[2].to_le_bytes());
+    b[40..48].copy_from_slice(&f[3].to_le_bytes());
+    b[48..56].copy_from_slice(&f[4].to_le_bytes());
+    out.extend_from_slice(&b);
 }
 fn push_ehdr(out: &mut Vec<u8>, e_type: u16, isa: TargetIsa, entry: u64, ph: [u64; 3], sh: [u64; 2]) {
     out.extend_from_slice(b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00");
@@ -76,10 +93,33 @@ fn finish_tables(out: &mut Vec<u8>, symtab: &[u8], strtab: &[u8], shstr: &[u8]) 
     let shoff = out.len() as u64;
     if let Some(slot) = out.get_mut(40..48) { slot.copy_from_slice(&shoff.to_le_bytes()); }
     (offs, [symtab.len() as u64, strtab.len() as u64, shstr.len() as u64]) }
-fn push_tail_shdrs(out: &mut Vec<u8>, names: [u32; 3], offs: [u64; 3], lens: [u64; 3], str_link: u32) {
-    push_shdr(out, [names[0], 2, str_link, 2], [0, 0, offs[0], lens[0], 8, 24]);
-    push_shdr(out, [names[1], 3, 0, 0], [0, 0, offs[1], lens[1], 1, 0]);
-    push_shdr(out, [names[2], 3, 0, 0], [0, 0, offs[2], lens[2], 1, 0]);
+fn push_tail_shdrs(out: &mut Vec<u8>, meta: &[[u64; 3]; 3], str_link: u32) {
+    for (idx, &[nm, off, len]) in meta.iter().enumerate() {
+        let (ty, lnk, inf, aln, esz) = if idx == 0 {
+            (2u32, str_link, 2u32, 8u64, 24u64)
+        } else {
+            (3u32, 0u32, 0u32, 1u64, 0u64)
+        };
+        let [m0, m1, m2, m3] = (nm as u32).to_le_bytes();
+        let [t0, t1, t2, t3] = ty.to_le_bytes();
+        let [o0, o1, o2, o3, o4, o5, o6, o7] = off.to_le_bytes();
+        let [l0, l1, l2, l3, l4, l5, l6, l7] = len.to_le_bytes();
+        let [k0, k1, k2, k3] = lnk.to_le_bytes();
+        let [i0, i1, i2, i3] = inf.to_le_bytes();
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = aln.to_le_bytes();
+        let [e0, e1, e2, e3, e4, e5, e6, e7] = esz.to_le_bytes();
+        let b = [
+            m0, m1, m2, m3, t0, t1, t2, t3,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            o0, o1, o2, o3, o4, o5, o6, o7,
+            l0, l1, l2, l3, l4, l5, l6, l7,
+            k0, k1, k2, k3, i0, i1, i2, i3,
+            a0, a1, a2, a3, a4, a5, a6, a7,
+            e0, e1, e2, e3, e4, e5, e6, e7,
+        ];
+        out.extend_from_slice(&b);
+    }
 }
 pub fn emit_elf64_object(isa: TargetIsa, text: &[u8], syms: &[ElfSymbol],
     relocs: &[ElfReloc]) -> Result<Vec<u8>, CompileError> {
@@ -87,7 +127,8 @@ pub fn emit_elf64_object(isa: TargetIsa, text: &[u8], syms: &[ElfSymbol],
     let mut shstr = vec![0u8];
     let (n_text, n_rela) = (add_str(&mut shstr, ".text"),
         if relocs.is_empty() { 0 } else { add_str(&mut shstr, ".rela.text") });
-    let [n_note, t0, t1, t2] = add_strs(&mut shstr, [".note.GNU-stack", ".symtab", ".strtab", ".shstrtab"]);
+    let [n_note, t0, t1, t2] = [".note.GNU-stack", ".symtab", ".strtab", ".shstrtab"]
+        .map(|s| add_str(&mut shstr, s));
     let ((symtab, strtab), mut rela) = (build_symtab(text.len(), syms, 0)?, Vec::with_capacity(relocs.len() * 24));
     for rel in relocs {
         let elf_sym = u64::from(rel.sym_idx) + 2;
@@ -104,7 +145,8 @@ pub fn emit_elf64_object(isa: TargetIsa, text: &[u8], syms: &[ElfSymbol],
     push_shdr(&mut out, [n_text, 1, 0, 0], [6, 0, text_off, text.len() as u64, 16, 0]);
     if has_rela { push_shdr(&mut out, [n_rela, 4, sym_idx, 1], [0x40, 0, rela_off, rela.len() as u64, 8, 24]); }
     push_shdr(&mut out, [n_note, 1, 0, 0], [0, 0, note_off, 0, 1, 0]);
-    push_tail_shdrs(&mut out, [t0, t1, t2], offs, lens, sym_idx + 1);
+    let tail = [[u64::from(t0), offs[0], lens[0]], [u64::from(t1), offs[1], lens[1]], [u64::from(t2), offs[2], lens[2]]];
+    push_tail_shdrs(&mut out, &tail, sym_idx + 1);
     Ok(out) }
 pub fn emit_elf64_executable(isa: TargetIsa, text: &[u8], entry_off: u64, data: &[u8],
     bss_size: usize, syms: &[ElfSymbol]) -> Result<Vec<u8>, CompileError> {
@@ -115,8 +157,8 @@ pub fn emit_elf64_executable(isa: TargetIsa, text: &[u8], entry_off: u64, data: 
     let (data_off, text_end) = (data_vaddr - ELF_EXEC_BASE, ELF_EXEC_TEXT_OFF + text.len() as u64);
     let (rw_fsz, rw_msz) = (data.len() as u64, data.len().saturating_add(bss_size).max(64) as u64);
     let mut shstr = vec![0u8];
-    let [n_text, n_data, n_bss, t0, t1, t2] = add_strs(&mut shstr,
-        [".text", ".data", ".bss", ".symtab", ".strtab", ".shstrtab"]);
+    let [n_text, n_data, n_bss, t0, t1, t2] =
+        [".text", ".data", ".bss", ".symtab", ".strtab", ".shstrtab"].map(|s| add_str(&mut shstr, s));
     let (symtab, strtab) = build_symtab(text.len(), syms, ELF_EXEC_TEXT_VADDR)?;
     let mut out = Vec::with_capacity((data_off as usize) + data.len() + symtab.len() + strtab.len() + 512);
     push_ehdr(&mut out, ET_EXEC, isa, ELF_EXEC_TEXT_VADDR + entry_off, [64, 56, 3], [7, 6]);
@@ -134,7 +176,8 @@ pub fn emit_elf64_executable(isa: TargetIsa, text: &[u8], entry_off: u64, data: 
     push_shdr(&mut out, [n_text, 1, 0, 0], [6, ELF_EXEC_TEXT_VADDR, ELF_EXEC_TEXT_OFF, text.len() as u64, 16, 0]);
     push_shdr(&mut out, [n_data, 1, 0, 0], [3, data_vaddr, data_off, rw_fsz, 64, 0]);
     push_shdr(&mut out, [n_bss, 8, 0, 0], [3, data_vaddr + rw_fsz, data_off + rw_fsz, rw_msz - rw_fsz, 64, 0]);
-    push_tail_shdrs(&mut out, [t0, t1, t2], offs, lens, 5);
+    let tail = [[u64::from(t0), offs[0], lens[0]], [u64::from(t1), offs[1], lens[1]], [u64::from(t2), offs[2], lens[2]]];
+    push_tail_shdrs(&mut out, &tail, 5);
     Ok(out) }
 fn rd(b: &[u8], off: usize, w: usize) -> Result<u64, CompileError> {
     let s = b.get(off..off + w).ok_or_else(|| berr("elf64 unexpected eof"))?;
@@ -237,3 +280,13 @@ pub fn verify_elf64_executable(bytes: &[u8]) -> Result<ElfExecSummary, CompileEr
     let symbols = parse_func_syms(sc.sym_slice, sc.str_slice, sc.text_vaddr, sc.text_size)?;
     Ok(ElfExecSummary { machine, entry_vaddr: entry, text_vaddr: sc.text_vaddr, text_size: sc.text_size,
         data_vaddr: dv, data_filesz: dfs, data_memsz: dms, has_nonexec_gnu_stack: has_nx, symbols }) }
+pub fn emit_verified_elf64_exec(isa: TargetIsa, text: &[u8], entry_off: u64, data: &[u8],
+    bss_size: usize, syms: &[ElfSymbol]) -> Result<(Vec<u8>, ElfExecSummary), CompileError> {
+    let elf_bytes = emit_elf64_executable(isa, text, entry_off, data, bss_size, syms)?;
+    let (sum, entry_vaddr) = (verify_elf64_executable(&elf_bytes)?, ELF_EXEC_TEXT_VADDR + entry_off);
+    let data_vaddr = elf64_exec_data_vaddr(text.len());
+    if sum.machine != isa.e_machine() || !sum.has_nonexec_gnu_stack || sum.symbols.len() != syms.len()
+        || sum.entry_vaddr != entry_vaddr || sum.data_vaddr != data_vaddr {
+        return Err(berr("elf64 exec airlock verification mismatch"));
+    }
+    Ok((elf_bytes, sum)) }

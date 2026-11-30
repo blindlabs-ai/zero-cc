@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use crate::ir::{BufAccess, CompileError, Domain, Kernel, NodeId, Op, OutputWrite, LANES};
+use crate::ir::{BufAccess, CompileError, Domain, ElemTy, Kernel, NodeId, Op, OutputWrite};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct RegBudget { pub max_gprs: usize, pub max_vecs: usize }
 impl Default for RegBudget { fn default() -> Self { Self { max_gprs: 14, max_vecs: 16 } } }
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct ScheduleReport {
@@ -252,52 +252,71 @@ pub fn remat_readonly_loads(kernel: &Kernel, max_nodes: u8) -> Kernel {
             else { at(&map, o.val, 0) } }).collect();
     Kernel { name: kernel.name.clone(), bufs: kernel.bufs.clone(), nodes: out_n, outputs, proven_domains: out_d }
 }
-fn ref_expr(kernel: &Kernel, id: NodeId) -> String { match at(&kernel.nodes, id, Op::MemInit) {
+fn ref_prec(kernel: &Kernel, id: NodeId, prec: u8) -> String { match at(&kernel.nodes, id, Op::MemInit) {
+    Op::Const(i64::MIN) => "i64::MIN".into(),
+    Op::Const(c) if prec > 0 && c < 0 => format!("({c}_i64)"),
     Op::Const(c) => format!("{c}_i64"),
+    Op::FConst(b) if prec > 1 => format!("({b}_u32 as i64)"),
     Op::FConst(b) => format!("{b}_u32 as i64"),
     Op::MemInit => "0_i64".into(),
     _ => format!("v{id}"),
 }}
 fn fref(kernel: &Kernel, id: NodeId) -> String { match at(&kernel.nodes, id, Op::MemInit) {
     Op::FConst(b) => format!("f32::from_bits({b}_u32)"),
-    _ => format!("f32::from_bits({} as u32)", ref_expr(kernel, id)),
+    _ => format!("f32::from_bits({} as u32)", ref_prec(kernel, id, 1)),
+}}
+fn emit_load_cast(expr: String, ty: ElemTy) -> String { match ty {
+    ElemTy::I64 => expr,
+    ElemTy::F32 => format!("{expr}.to_bits() as i64"),
+    _ => format!("{expr} as i64"),
+}}
+fn emit_store_rhs(kernel: &Kernel, ty: ElemTy, val: NodeId) -> String { match ty {
+    ElemTy::I64 => ref_prec(kernel, val, 0),
+    ElemTy::F32 => fref(kernel, val),
+    _ => format!("{} as {}", ref_prec(kernel, val, 1), ty.rust_name()),
 }}
 fn emit_op_rhs(kernel: &Kernel, doms: &[Domain], id: NodeId) -> String {
-    let r = |x: NodeId| ref_expr(kernel, x);
-    let bname = |buf: u8| kernel.bufs.get(usize::from(buf)).map_or("", |b| b.name.as_str());
+    let (r, rc, ra) = (|x| ref_prec(kernel, x, 0), |x| ref_prec(kernel, x, 1), |x| ref_prec(kernel, x, 2));
     match at(&kernel.nodes, id, Op::MemInit) {
-        Op::MemInit | Op::Const(_) => ref_expr(kernel, id),
-        Op::Load { buf, lane, .. } => format!("{}[{lane}]", bname(buf)),
+        Op::MemInit | Op::Const(_) => r(id),
+        Op::Load { buf, lane, .. } => match kernel.bufs.get(usize::from(buf)) {
+            Some(b) => emit_load_cast(format!("{}[{lane}]", b.name), b.elem_ty),
+            None => "0_i64".into(),
+        },
         Op::Store { val, .. } => r(val),
         Op::LoadLut { buf, idx } => {
-            let ix = r(idx);
+            let ix = rc(idx);
             let Some(b) = kernel.bufs.get(usize::from(buf)) else { return format!("0_i64 /* {ix} */") };
-            if let BufAccess::LookupTable(n) = b.access { if n.is_power_of_two()
-                && doms.get(idx).is_some_and(|d| !d.is_empty() && d.lo >= 0 && d.hi < n as i64) {
-                return format!("{}[({ix} as usize) & {}]", b.name, n - 1); }}
-            format!("{}[{ix} as usize]", b.name)
+            let raw = if let BufAccess::LookupTable(n) = b.access {
+                if n.is_power_of_two()
+                    && doms.get(idx).is_some_and(|d| !d.is_empty() && d.lo >= 0 && d.hi < n as i64) {
+                    format!("{}[({ix} as usize) & {}]", b.name, n - 1)
+                } else { format!("{}[{ix} as usize]", b.name) }
+            } else { format!("{}[{ix} as usize]", b.name) };
+            emit_load_cast(raw, b.elem_ty)
         }
         Op::BoundsCheck { idx, limit } => format!("{{ assert!({0} >= 0 && {0} < {limit}); {0} }}", r(idx)),
-        Op::Add(a, b) => format!("{}.wrapping_add({})", r(a), r(b)),
-        Op::Sub(a, b) => format!("{}.wrapping_sub({})", r(a), r(b)),
+        Op::Add(a, b) => format!("{}.wrapping_add({})", ra(a), r(b)),
+        Op::Sub(a, b) => format!("{}.wrapping_sub({})", ra(a), r(b)),
         Op::Mul(a, b) => if doms.get(a).is_some_and(|d| d.fits_u32()) && doms.get(b).is_some_and(|d| d.fits_u32()) {
-            format!("(({} as u32 as u64).wrapping_mul({} as u32 as u64)) as i64", r(a), r(b))
-        } else { format!("{}.wrapping_mul({})", r(a), r(b)) },
+            format!("({} as u32 as u64).wrapping_mul({} as u32 as u64) as i64", rc(a), rc(b))
+        } else { format!("{}.wrapping_mul({})", ra(a), r(b)) },
         Op::Div(a, b) => format!("{} / {}", r(a), r(b)),
         Op::Rem(a, b) => format!("{} % {}", r(a), r(b)),
-        Op::Shl(a, s) => format!("{}.wrapping_shl({s})", r(a)),
-        Op::Shr(a, s) => if doms.get(a).is_some_and(|d| d.is_nonneg()) { format!("(({} as u64) >> {s}) as i64", r(a)) }
+        Op::Shl(a, s) => format!("{}.wrapping_shl({s})", ra(a)),
+        Op::Shr(a, s) => if doms.get(a).is_some_and(|d| d.is_nonneg()) { format!("(({} as u64) >> {s}) as i64", rc(a)) }
             else { format!("{} >> {s}", r(a)) },
-        Op::Ushr(a, s) => format!("(({} as u64) >> {s}) as i64", r(a)),
-        Op::ShlVar(a, b) => format!("(({} as u64).wrapping_shl(({} as u32) & 63)) as i64", r(a), r(b)),
-        Op::ShrVarU(a, b) => format!("(({} as u64).wrapping_shr(({} as u32) & 63)) as i64", r(a), r(b)),
+        Op::Ushr(a, s) => format!("(({} as u64) >> {s}) as i64", rc(a)),
+        Op::ShlVar(a, b) => format!("({} as u64).wrapping_shl({} as u32) as i64", rc(a), rc(b)),
+        Op::ShrVarU(a, b) => format!("({} as u64).wrapping_shr({} as u32) as i64", rc(a), rc(b)),
         Op::BitAnd(a, b) => format!("{} & {}", r(a), r(b)),
         Op::BitOr(a, b) => format!("{} | {}", r(a), r(b)),
         Op::BitXor(a, b) => format!("{} ^ {}", r(a), r(b)),
-        Op::Popcnt(a) => format!("(({} as u64).count_ones()) as i64", r(a)),
-        Op::Tzcnt(a) => format!("(({} as u64).trailing_zeros()) as i64", r(a)),
-        Op::Cmp(k, a, b) => if k.is_unsigned() { format!("(({} as u64) {} ({} as u64)) as i64", r(a), k.sym(), r(b)) }
-            else { format!("({} {} {}) as i64", r(a), k.sym(), r(b)) },
+        Op::Popcnt(a) => format!("({} as u64).count_ones() as i64", rc(a)),
+        Op::Tzcnt(a) => format!("({} as u64).trailing_zeros() as i64", rc(a)),
+        Op::Cmp(k, a, b) => if k.is_unsigned() {
+            format!("(({} as u64) {} ({} as u64)) as i64", rc(a), k.sym(), rc(b))
+        } else { format!("({} {} {}) as i64", r(a), k.sym(), r(b)) },
         Op::Select { cond: c, t_val: t, f_val: f } => format!("if {} != 0_i64 {{ {} }} else {{ {} }}",
             r(c), r(t), r(f)),
         Op::FConst(b) => format!("{b}_u32 as i64"),
@@ -307,10 +326,8 @@ fn emit_op_rhs(kernel: &Kernel, doms: &[Domain], id: NodeId) -> String {
         Op::FDiv(a, b) => format!("({} / {}).to_bits() as i64", fref(kernel, a), fref(kernel, b)),
         Op::FFma(a, b, c) => format!("{}.mul_add({}, {}).to_bits() as i64",
             fref(kernel, a), fref(kernel, b), fref(kernel, c)),
-        Op::FMax(a, b) => format!("{{ let (a, b) = ({}, {}); (if a > b {{ a }} else {{ b }}).to_bits() as i64 }}",
-            fref(kernel, a), fref(kernel, b)),
-        Op::FMin(a, b) => format!("{{ let (a, b) = ({}, {}); (if a < b {{ a }} else {{ b }}).to_bits() as i64 }}",
-            fref(kernel, a), fref(kernel, b)),
+        Op::FMax(a, b) => format!("{}.max({}).to_bits() as i64", fref(kernel, a), fref(kernel, b)),
+        Op::FMin(a, b) => format!("{}.min({}).to_bits() as i64", fref(kernel, a), fref(kernel, b)),
         Op::FSqrt(a) => format!("{}.sqrt().to_bits() as i64", fref(kernel, a)),
         Op::FNeg(a) => format!("(-{}).to_bits() as i64", fref(kernel, a)),
         Op::FAbs(a) => format!("{}.abs().to_bits() as i64", fref(kernel, a)),
@@ -321,7 +338,7 @@ fn drain_outputs(s: &mut String, kernel: &Kernel, sched: &ScheduleReport, oc: &m
     while let Some(&(st, oi)) = sched.output_order.get(*oc) {
         if step.is_some_and(|want| st != want) { break; }
         if let Some((o, b)) = kernel.outputs.get(oi).and_then(|o| Some((o, kernel.bufs.get(usize::from(o.buf))?))) {
-            let _ = writeln!(s, "    {}[{}] = {};", b.name, o.lane, ref_expr(kernel, o.val));
+            let _ = writeln!(s, "    {}[{}] = {};", b.name, o.lane, emit_store_rhs(kernel, b.elem_ty, o.val));
         }
         *oc += 1;
     }
@@ -338,15 +355,17 @@ pub fn emit_rust(kernel: &Kernel, sched: &ScheduleReport) -> Result<String, Comp
             let m = if d.modulus > 1 { format!(" mod {} == {}", d.modulus, d.rem) } else { String::new() };
             let _ = writeln!(s, "/// @domain {}: {}..={}{m}", b.name, d.lo, d.hi);
         }
+        let ty = b.elem_ty.rust_name();
         if let BufAccess::LookupTable(len) = b.access {
-            let p = format!("{}: &[i64; {len}]", b.name);
+            let p = format!("{}: &[{ty}; {len}]", b.name);
             params.push(p.clone());
             bparams.push(p);
             args.push(b.name.clone());
         } else {
             let m = if matches!(b.access, BufAccess::MutNoAlias) { "mut " } else { "" };
-            params.push(format!("{}: &{m}[i64; {LANES}]", b.name));
-            bparams.push(format!("{}: &{m}[[i64; {LANES}]]", b.name));
+            let lanes = b.lanes;
+            params.push(format!("{}: &{m}[{ty}; {lanes}]", b.name));
+            bparams.push(format!("{}: &{m}[[{ty}; {lanes}]]", b.name));
             args.push(format!("&{m}{}[blk]", b.name));
             lbufs.push(b.name.as_str());
         }
@@ -356,7 +375,7 @@ pub fn emit_rust(kernel: &Kernel, sched: &ScheduleReport) -> Result<String, Comp
         drain_outputs(&mut s, kernel, sched, &mut oc, Some(step));
         if let Some(Op::Store { buf, lane, val, .. }) = kernel.nodes.get(id).copied() {
             if let Some(b) = kernel.bufs.get(usize::from(buf)) {
-                let _ = writeln!(s, "    {}[{lane}] = {};", b.name, ref_expr(kernel, val)); }}
+                let _ = writeln!(s, "    {}[{lane}] = {};", b.name, emit_store_rhs(kernel, b.elem_ty, val)); }}
         else { let _ = writeln!(s, "    let v{id}: i64 = {};", emit_op_rhs(kernel, &doms, id)); }
     }
     drain_outputs(&mut s, kernel, sched, &mut oc, None);

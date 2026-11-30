@@ -433,6 +433,7 @@ fn wasm32_all_six_zero_rans_kernels_4096_blocks_bit_exact() {
     let mut ov = BTreeMap::new();
     ov.insert("*".to_string(), doms);
     let res_src = fs::read_to_string(zr_root.join("residual.rs")).expect("read residual.rs");
+    let sock_src = fs::read_to_string(zr_root.join("socket_kernels.rs")).expect("read socket_kernels.rs");
     const RANS_REFILL_SRC: &str = r#"
     pub const fn rans_refill_branchless(next: u32, word: u16) -> (u32, usize) {
         let need = if next < 32_768 { 1u32 } else { 0u32 };
@@ -443,15 +444,20 @@ fn wasm32_all_six_zero_rans_kernels_4096_blocks_bit_exact() {
     }
     "#;
     let res_kernels = parse_rust_file_kernels(&res_src, &ov);
+    let sock_kernels = parse_rust_file_kernels(&sock_src, &ov);
     let rans_kernels = parse_rust_file_kernels(RANS_REFILL_SRC, &ov);
-    let all_extracted: Vec<Kernel> = res_kernels.into_iter().chain(rans_kernels).collect();
+    let all_extracted: Vec<Kernel> = res_kernels
+        .into_iter()
+        .chain(sock_kernels)
+        .chain(rans_kernels)
+        .collect();
 
     let targets = [
-        ("idct8_1d_combine", WasmVectorMode::VerticalI64x2),
-        ("dct8_1d_even", WasmVectorMode::VerticalI64x2),
-        ("dct8_1d_odd", WasmVectorMode::VerticalI64x2),
-        ("idct8_1d_even", WasmVectorMode::VerticalI64x2),
-        ("idct8_1d_odd", WasmVectorMode::VerticalI64x2),
+        ("paeth_pred8", WasmVectorMode::VerticalI64x2),
+        ("grad_socket8", WasmVectorMode::HorizontalI32x4),
+        ("nc_hash_o2_8", WasmVectorMode::HorizontalI32x4),
+        ("zigzag_encode_i16", WasmVectorMode::VerticalI64x2),
+        ("dst7_4_step", WasmVectorMode::HorizontalI32x4),
         ("rans_refill_branchless", WasmVectorMode::HorizontalI32x4),
     ];
 
@@ -579,6 +585,8 @@ fn wasm32_cli_emit_wasm_zero_rans_dir_and_single() {
     let zr_src = dir.join("in_src");
     fs::create_dir_all(&zr_src).expect("create in_src");
     fs::copy(zr_orig.join("residual.rs"), zr_src.join("residual.rs")).expect("copy residual.rs");
+    fs::copy(zr_orig.join("socket_kernels.rs"), zr_src.join("socket_kernels.rs"))
+        .expect("copy socket_kernels.rs");
     const RANS_REFILL_SRC: &str = r#"
     pub const fn rans_refill_branchless(next: u32, word: u16) -> (u32, usize) {
         let need = if next < 32_768 { 1u32 } else { 0u32 };
@@ -613,11 +621,11 @@ fn wasm32_cli_emit_wasm_zero_rans_dir_and_single() {
     println!("CLI --emit-wasm ../zero-rans/src finished in {wall_ms:.2} ms");
 
     for kname in [
-        "idct8_1d_combine",
-        "dct8_1d_even",
-        "dct8_1d_odd",
-        "idct8_1d_even",
-        "idct8_1d_odd",
+        "paeth_pred8",
+        "grad_socket8",
+        "nc_hash_o2_8",
+        "zigzag_encode_i16",
+        "dst7_4_step",
         "rans_refill_branchless",
     ] {
         let p = out_dir.join(format!("{kname}.wasm"));
@@ -628,14 +636,14 @@ fn wasm32_cli_emit_wasm_zero_rans_dir_and_single() {
     }
 
     // Single-kernel CLI emit + Node v22 WebAssembly.validate check
-    let single_path = dir.join("idct8_1d_odd.wasm");
+    let single_path = dir.join("dst7_4_step.wasm");
     let out2 = Command::new(bin)
         .arg(zr_src.join("residual.rs"))
         .args([
             "--kernel",
-            "idct8_1d_odd",
+            "dst7_4_step",
             "--domain",
-            "raw: -262144..=262144",
+            "x: -32768..=32767",
             "--target",
             "wasm32",
             "--emit-wasm",
@@ -684,7 +692,7 @@ fn wasm32_cli_emit_wasm_zero_rans_dir_and_single() {
         .args([
             "-e",
             &format!(
-                "const b=require('fs').readFileSync({:?}); if(!WebAssembly.validate(b)) process.exit(2); WebAssembly.instantiate(b,{{}}).then(r=>{{ const e=r.instance.exports; if(typeof e.zero_cc_idct8_1d_odd_batch!=='function'||typeof e.zero_cc_rans_refill_branchless_batch!=='function') process.exit(3); }}).catch(()=>process.exit(4));",
+                "const b=require('fs').readFileSync({:?}); if(!WebAssembly.validate(b)) process.exit(2); WebAssembly.instantiate(b,{{}}).then(r=>{{ const e=r.instance.exports; if(typeof e.zero_cc_dst7_4_step_batch!=='function'||typeof e.zero_cc_rans_refill_branchless_batch!=='function') process.exit(3); }}).catch(()=>process.exit(4));",
                 bundle_path.to_string_lossy()
             ),
         ])
@@ -725,7 +733,7 @@ fn wasm32_cli_emit_wasm_zero_rans_dir_and_single() {
             "--domain",
             "raw: -262144..=262144, x: -2097152..=2097152, even: -1000000000..=1000000000, odd: -1000000000..=1000000000, next: 0..=4294967295",
             "--kernel",
-            "dct8_1d_even,dct8_1d_odd,idct8_1d_even,idct8_1d_odd,idct8_1d_combine,rans_refill_branchless",
+            "paeth_pred8,grad_socket8,nc_hash_o2_8,zigzag_encode_i16,dst7_4_step,rans_refill_branchless",
             "--wasm-import-memory",
             "--emit-wasm",
         ])
@@ -755,12 +763,11 @@ fn wasm32_cli_emit_wasm_zero_rans_dir_and_single() {
                  const inst=new WebAssembly.Instance(m,{{env:{{memory:mem}}}}); \
                  const e=inst.exports; \
                  if('memory' in e) process.exit(3); \
-                 const i32=new Int32Array(mem.buffer,0,16); \
-                 for(let i=0;i<8;i++) i32[i]=i*10-35; \
-                 e.zero_cc_dct8_1d_even_batch(0,64,2); \
-                 e.zero_cc_dct8_1d_odd_batch(0,64,2); \
-                 const o32=new Int32Array(mem.buffer,64,8); \
-                 if(o32[0]!==0||o32[1]===0) process.exit(4);",
+                 const i16a=new Int16Array(mem.buffer,0,16); \
+                 i16a[0]=0; i16a[1]=-1; i16a[2]=2; \
+                 e.zero_cc_zigzag_encode_i16_batch(0,64,2); \
+                 const o16=new Uint16Array(mem.buffer,64,8); \
+                 if(o16[0]!==0||o16[1]!==1||o16[2]!==4) process.exit(4);",
                 imp_path.to_string_lossy()
             ),
         ])

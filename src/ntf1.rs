@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use crate::CompiledKernel;
-const SVO_BAN: &[&str] = &["the", "is", "are", "was", "were", "this", "that", "should", "must", "we", "our"];
+pub(crate) const SVO_BAN: &[&str] = &["the", "is", "are", "was", "were", "this", "that", "should", "must", "we", "our"];
 define_errors! { Ntf1Error,
     NonAscii(usize) | Self::NonAscii(l) => "ntf1: non-ASCII line {l}";
     MissingHeader | Self::MissingHeader => "ntf1: missing header";
@@ -126,7 +126,12 @@ pub fn verify_ntf1_airlock(src: &str) -> Result<String, Ntf1Error> {
     (rep == spec && emit_ntf1(&rep) == canon).then_some(canon).ok_or(Ntf1Error::AirlockMismatch)
 }
 pub fn export_kernel_ntf1(c: &CompiledKernel) -> String {
-    let (k, ol, sc, oc) = (&c.optimized.name, c.original_cost.total_latency, &c.schedule, &c.optimized_cost);
+    let (raw_k, ol, sc, oc) = (&c.optimized.name, c.original_cost.total_latency, &c.schedule, &c.optimized_cost);
+    let k = if SVO_BAN.contains(&raw_k.to_ascii_lowercase().as_str()) {
+        format!("fn_{raw_k}")
+    } else {
+        raw_k.clone()
+    };
     let (g, v, dr, bc) = (sc.peak_gprs, sc.peak_vecs, oc.divs_rems, oc.bounds_checks);
     format!("NTF1 kernel.{k}\n+t Kernel.{k} -> IR |> EGraph |> SethiUllman |> RustO3\n\
         +t Cost.orig/lat={ol} -> Cost.opt/lat={}\n+t Regs/gprs={g} -> Regs/vecs={v}\n\

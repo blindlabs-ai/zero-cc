@@ -309,14 +309,14 @@ fn ref_rans_refill_branchless_batch(
     next: &[[u32; 8]],
     word: &[[u16; 8]],
     out0: &mut [[u32; 8]],
-    out1: &mut [[i64; 8]],
+    out1: &mut [[u64; 8]],
 ) {
     let n = next.len().min(word.len()).min(out0.len()).min(out1.len());
     for b in 0..n {
         for l in 0..8 {
             let (st, adv) = ref_rans_refill_branchless(next[b][l], word[b][l]);
             out0[b][l] = st;
-            out1[b][l] = adv as i64;
+            out1[b][l] = adv as u64;
         }
     }
 }
@@ -474,9 +474,9 @@ fn main() {
         }
     }
     let mut r0_ref = vec![[0u32; 8]; PARITY_BLOCKS];
-    let mut r1_ref = vec![[0i64; 8]; PARITY_BLOCKS];
+    let mut r1_ref = vec![[0u64; 8]; PARITY_BLOCKS];
     let mut r0_zcc = vec![[0u32; 8]; PARITY_BLOCKS];
-    let mut r1_zcc = vec![[0i64; 8]; PARITY_BLOCKS];
+    let mut r1_zcc = vec![[0u64; 8]; PARITY_BLOCKS];
     ref_rans_refill_branchless_batch(&rnext, &rword, &mut r0_ref, &mut r1_ref);
     zcc_rans_refill_branchless::rans_refill_branchless_batch(&rnext, &rword, &mut r0_zcc, &mut r1_zcc);
     assert_eq!(r0_ref, r0_zcc, "rans_refill_branchless out0 4096-block parity mismatch");
@@ -505,7 +505,7 @@ fn main() {
         assert_eq!(&comb_ref[..tail_n], &tc[..], "idct8_1d_combine tail_n={tail_n} mismatch");
 
         let mut tr0 = vec![[0u32; 8]; tail_n];
-        let mut tr1 = vec![[0i64; 8]; tail_n];
+        let mut tr1 = vec![[0u64; 8]; tail_n];
         zcc_rans_refill_branchless::rans_refill_branchless_batch(
             &rnext[..tail_n],
             &rword[..tail_n],
@@ -643,7 +643,72 @@ fn zero_rans_six_kernels_bit_exact_et_exec_objdump_and_live_bench() {
     overrides.insert("*".to_string(), doms);
 
     let residual_src = fs::read_to_string(rans_src_dir.join("residual.rs")).expect("read residual.rs");
-    const RANS_REFILL_SRC: &str = r#"
+    const LEGACY_KERNELS_SRC: &str = r#"
+    const fn saturate_i32_from_i64(v: i64) -> i32 {
+        let hi = if v > 2_147_483_647 { 2_147_483_647 } else { v };
+        if hi < -2_147_483_648 { -2_147_483_648 } else { hi as i32 }
+    }
+    pub fn dct8_1d_even(x: &[i32; 8], out: &mut [i32; 8]) {
+        let a0 = (x[0] as i64) + (x[7] as i64);
+        let a3 = (x[3] as i64) + (x[4] as i64);
+        let a1 = (x[1] as i64) + (x[6] as i64);
+        let a2 = (x[2] as i64) + (x[5] as i64);
+        let e0 = a0 + a3;
+        let e1 = a1 + a2;
+        out[0] = saturate_i32_from_i64((e0 + e1) * 8);
+        out[4] = saturate_i32_from_i64((e0 - e1) * 8);
+        let e2 = a0 - a3;
+        let e3 = a1 - a2;
+        out[2] = saturate_i32_from_i64(10 * e2 + 4 * e3);
+        out[6] = saturate_i32_from_i64(4 * e2 - 10 * e3);
+    }
+    pub fn dct8_1d_odd(x: &[i32; 8], out: &mut [i32; 8]) {
+        let b0 = (x[0] as i64) - (x[7] as i64);
+        let b1 = (x[1] as i64) - (x[6] as i64);
+        let b2 = (x[2] as i64) - (x[5] as i64);
+        let b3 = (x[3] as i64) - (x[4] as i64);
+        out[1] = saturate_i32_from_i64(12 * b0 + 10 * b1 + 6 * b2 + 3 * b3);
+        out[3] = saturate_i32_from_i64(10 * b0 - 3 * b1 - 12 * b2 - 6 * b3);
+        out[5] = saturate_i32_from_i64(6 * b0 - 12 * b1 + 3 * b2 + 10 * b3);
+        out[7] = saturate_i32_from_i64(3 * b0 - 6 * b1 + 10 * b2 - 12 * b3);
+    }
+    pub fn idct8_1d_even(raw: &[i32; 8], even: &mut [i64; 4]) {
+        let y0 = raw[0] as i64;
+        let y4 = raw[4] as i64;
+        let y2 = ((raw[2] as i64) * 32 + 14) / 29;
+        let y6 = ((raw[6] as i64) * 32 + 14) / 29;
+        let e0 = 8 * (y0 + y4);
+        let e2 = 10 * y2 + 4 * y6;
+        even[0] = e0 + e2;
+        even[3] = e0 - e2;
+        let e1 = 8 * (y0 - y4);
+        let e3 = 4 * y2 - 10 * y6;
+        even[1] = e1 + e3;
+        even[2] = e1 - e3;
+    }
+    pub fn idct8_1d_odd(raw: &[i32; 8], odd: &mut [i64; 4]) {
+        let y1 = ((raw[1] as i64) * 256 + 144) / 289;
+        let y3 = ((raw[3] as i64) * 256 + 144) / 289;
+        let y5 = ((raw[5] as i64) * 256 + 144) / 289;
+        let y7 = ((raw[7] as i64) * 256 + 144) / 289;
+        odd[0] = 12 * y1 + 10 * y3 + 6 * y5 + 3 * y7;
+        odd[1] = 10 * y1 - 3 * y3 - 12 * y5 - 6 * y7;
+        odd[2] = 6 * y1 - 12 * y3 + 3 * y5 + 10 * y7;
+        odd[3] = 3 * y1 - 6 * y3 + 10 * y5 - 12 * y7;
+    }
+    pub fn idct8_1d_combine(even: &[i64; 4], odd: &[i64; 4], out: &mut [i32; 8]) {
+        for k in 0..4usize {
+            let a = even[k];
+            let b = odd[k];
+            if a >= -70_000_000_000 && b >= -70_000_000_000 && a <= 70_000_000_000 && b <= 70_000_000_000 {
+                out[k] = saturate_i32_from_i64(a + b);
+                out[7 - k] = saturate_i32_from_i64(a - b);
+            } else {
+                out[k] = 0;
+                out[7 - k] = 0;
+            }
+        }
+    }
     pub const fn rans_refill_branchless(next: u32, word: u16) -> (u32, usize) {
         let need = if next < 32_768 { 1u32 } else { 0u32 };
         let mask = 0u32.wrapping_sub(need);
@@ -656,8 +721,8 @@ fn zero_rans_six_kernels_bit_exact_et_exec_objdump_and_live_bench() {
     for k in parse_rust_file_kernels(&residual_src, &overrides) {
         extracted.insert(k.name.clone(), k);
     }
-    for k in parse_rust_file_kernels(RANS_REFILL_SRC, &overrides) {
-        extracted.insert(k.name.clone(), k);
+    for k in parse_rust_file_kernels(LEGACY_KERNELS_SRC, &overrides) {
+        extracted.entry(k.name.clone()).or_insert(k);
     }
 
     let targets = [

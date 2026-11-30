@@ -910,7 +910,7 @@ pub fn spill_14(inp: &[i64; 8], out: &mut [i64; 8]) {
     assert_ne!(compile_rust_source(virtio_src, RegBudget::default()).is_ok(), compile_rust_source(spill_src, RegBudget::default()).is_ok());
     assert!(matches!(compile_rust_source(spill_src, RegBudget::default()), Err(CompileError::RegisterSpill { .. })));
 
-    let bad_loop = "pub fn bad_loop(a: &[i64; 8], out: &mut [i64; 8]) { for i in 0..32 { out[0] = a[0] + i; } }";
+    let bad_loop = "pub fn bad_loop(a: &[i64; 8], out: &mut [i64; 8]) { for i in 0..65 { out[0] = a[0] + i; } }";
     assert!(matches!(parse_rust_kernel(bad_loop), Err(CompileError::ParseError(_))));
 
     let ushr_src = "/// @domain a: -10..=10\npub fn ok_ushr(a: &[i64; 8], out: &mut [i64; 8]) { out[0] = ((a[0] as u64) >> 2) as i64; }";
@@ -1095,6 +1095,67 @@ pub fn branchless_clamp_and_mux(sig: &[i64; 8], thresh: &[i64; 8], out: &mut [i6
         let _ = std::fs::remove_file(&em_tmp);
         let _ = std::fs::remove_file(&rlib_tmp);
     }
+}
+
+#[test]
+fn portable_cpu_specs_optimal_lanes_and_64b_bounds() {
+    use zero_cc::cpu_spec::{
+        all_supported_cpu_specs, default_cpu_specs, resolve_cpu_profile, SimdTier,
+    };
+    use zero_cc::ir::{ElemTy, AVX512_U16_LANES, AVX512_U8_LANES};
+
+    assert_eq!(default_cpu_specs().expect("x86 specs").len(), 10);
+    let all = all_supported_cpu_specs().expect("all 13 specs");
+    assert_eq!(all.len(), 13);
+
+    let arm = resolve_cpu_profile(Some("arm_neoverse_v2"), None).expect("arm_neoverse_v2");
+    assert_eq!(arm.simd, SimdTier::Neon128);
+    assert_eq!(arm.line_bytes, 64);
+    assert_eq!((arm.optimal_lanes(ElemTy::U32), arm.optimal_lanes(ElemTy::U8)), (4, 16));
+
+    let apple = resolve_cpu_profile(Some("apple_m_neon"), None).expect("apple_m_neon");
+    assert_eq!(apple.simd, SimdTier::Neon128);
+    assert_eq!(apple.l1d_kib, 128);
+    assert_eq!((apple.optimal_lanes(ElemTy::U32), apple.optimal_lanes(ElemTy::U8)), (4, 16));
+
+    let wasm = resolve_cpu_profile(Some("wasm32_simd128"), None).expect("wasm32_simd128");
+    assert_eq!(wasm.simd, SimdTier::WasmSimd128);
+    assert_eq!((wasm.optimal_lanes(ElemTy::U32), wasm.optimal_lanes(ElemTy::U8)), (4, 16));
+
+    let zen1 = resolve_cpu_profile(Some("zen1_naples"), None).expect("zen1_naples");
+    assert_eq!((zen1.optimal_lanes(ElemTy::U32), zen1.optimal_lanes(ElemTy::U8)), (4, 16));
+    let zen2 = resolve_cpu_profile(Some("zen2_rome"), None).expect("zen2_rome");
+    assert_eq!((zen2.optimal_lanes(ElemTy::U32), zen2.optimal_lanes(ElemTy::U8)), (8, 32));
+    let zen4 = resolve_cpu_profile(Some("zen4_genoa"), None).expect("zen4_genoa");
+    assert_eq!((zen4.optimal_lanes(ElemTy::U32), zen4.optimal_lanes(ElemTy::U8)), (8, 32));
+    let zen5 = resolve_cpu_profile(Some("zen5_turin"), None).expect("zen5_turin");
+    assert_eq!((zen5.optimal_lanes(ElemTy::U32), zen5.optimal_lanes(ElemTy::U8)), (16, 64));
+    let gnr = resolve_cpu_profile(Some("intel_granite_rapids"), None).expect("granite_rapids");
+    assert_eq!((gnr.optimal_lanes(ElemTy::U32), gnr.optimal_lanes(ElemTy::U8)), (16, 64));
+
+    assert_eq!((AVX512_U8_LANES, AVX512_U16_LANES), (64, 32));
+    assert_eq!(ElemTy::U8.max_lanes(), 64);
+    assert_eq!((ElemTy::U16.max_lanes(), ElemTy::I16.max_lanes()), (32, 32));
+    assert_eq!((ElemTy::U32.max_lanes(), ElemTy::I32.max_lanes(), ElemTy::F32.max_lanes()), (16, 16, 16));
+    assert_eq!((ElemTy::U64.max_lanes(), ElemTy::I64.max_lanes()), (8, 8));
+
+    let d16 = Op::Tzcnt(0usize).eval_domain(
+        |_| Domain::range(1i64 << 16, (1i64 << 17) - 1),
+        |_| Domain::top(),
+        |_| false,
+    );
+    assert_eq!(d16, Domain::range(0, 16));
+    let d32 = Op::Tzcnt(0usize).eval_domain(
+        |_| Domain::range(1i64 << 32, (1i64 << 33) - 1),
+        |_| Domain::top(),
+        |_| false,
+    );
+    assert_eq!(d32, Domain::range(0, 32));
+
+    let ok64 = "pub fn copy64(a: &[u8; 64], out: &mut [u8; 64]) { for i in 0..64 { out[i] = a[i]; } }";
+    let k64 = parse_rust_kernel(ok64).expect("parse 64-lane u8 loop");
+    assert_eq!(k64.bufs[0].lanes, 64);
+    assert_eq!(k64.bufs[1].lanes, 64);
 }
 
 #[cfg(kani)]

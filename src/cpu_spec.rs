@@ -3,9 +3,10 @@ use std::fs;
 use std::path::Path;
 
 use crate::codegen::RegBudget;
-use crate::ir::CompileError;
+use crate::ir::{CompileError, ElemTy};
 
 pub const DEFAULT_AMD_ZEN_EPYC_SPEC: &str = include_str!("../specs/amd_zen_epyc.spec");
+pub const DEFAULT_PORTABLE_SPEC: &str = include_str!("../specs/arm_wasm_portable.spec");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SimdTier {
@@ -13,6 +14,8 @@ pub enum SimdTier {
     Avx2,
     Avx512Split256,
     Avx512Native512,
+    Neon128,
+    WasmSimd128,
 }
 
 impl SimdTier {
@@ -22,6 +25,8 @@ impl SimdTier {
             Self::Avx2 => "avx2",
             Self::Avx512Split256 => "avx512_256x2",
             Self::Avx512Native512 => "avx512_512",
+            Self::Neon128 => "neon128",
+            Self::WasmSimd128 => "wasm_simd128",
         }
     }
 
@@ -31,6 +36,8 @@ impl SimdTier {
             "avx2" => Ok(Self::Avx2),
             "avx512_256x2" => Ok(Self::Avx512Split256),
             "avx512_512" => Ok(Self::Avx512Native512),
+            "neon128" => Ok(Self::Neon128),
+            "wasm_simd128" => Ok(Self::WasmSimd128),
             other => Err(CompileError::ParseError(format!("unknown simd tier '{other}'"))),
         }
     }
@@ -106,6 +113,18 @@ impl CpuProfile {
 
     pub const fn supports_avx512(&self) -> bool {
         self.vec_bits >= 512 && self.vec_regs >= 32
+    }
+
+    pub const fn optimal_lanes(&self, ty: ElemTy) -> usize {
+        let raw = (self.native_pipe_bits / 8) / (ty.bytes() as usize);
+        let max_l = ty.max_lanes();
+        if raw < 1 {
+            1
+        } else if raw > max_l {
+            max_l
+        } else {
+            raw
+        }
     }
 }
 
@@ -243,6 +262,12 @@ pub fn parse_cpu_specs(src: &str) -> Result<Vec<CpuProfile>, CompileError> {
 
 pub fn default_cpu_specs() -> Result<Vec<CpuProfile>, CompileError> {
     parse_cpu_specs(DEFAULT_AMD_ZEN_EPYC_SPEC)
+}
+
+pub fn all_supported_cpu_specs() -> Result<Vec<CpuProfile>, CompileError> {
+    let mut specs = default_cpu_specs()?;
+    specs.extend(parse_cpu_specs(DEFAULT_PORTABLE_SPEC)?);
+    Ok(specs)
 }
 
 pub fn load_cpu_specs_from_path(path: &Path) -> Result<Vec<CpuProfile>, CompileError> {
@@ -439,7 +464,7 @@ pub fn resolve_cpu_profile(
 ) -> Result<CpuProfile, CompileError> {
     let specs = match spec_path {
         Some(p) => load_cpu_specs_from_path(p)?,
-        None => default_cpu_specs()?,
+        None => all_supported_cpu_specs()?,
     };
     match cpu_arg.map(str::trim) {
         None | Some("") | Some("auto") => Ok(detect_host_profile(&specs)),

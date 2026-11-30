@@ -1,7 +1,6 @@
 use crate::codegen::{schedule_and_verify, RegBudget, ScheduleReport};
 use crate::ir::{BufAccess, CmpKind, CompileError, Domain, ElemTy, Kernel, NodeId, Op, LANES};
 use crate::{optimize_kernel, rust_fe::parse_rust_kernel};
-
 pub const WASM_MAGIC_VERSION: [u8; 8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
 pub const WASM_DEFAULT_MEM_PAGES: u32 = 4;
 type Res<T> = Result<T, CompileError>;
@@ -56,7 +55,6 @@ const fn alu_opc(op: Op<NodeId>) -> Option<(u8, u32, u32, Option<u8>)> {
         _ => return None,
     })
 }
-
 #[derive(Default)]
 struct WasmBuf(Vec<u8>);
 impl WasmBuf {
@@ -89,7 +87,6 @@ impl WasmBuf {
     fn v128(&mut self, v: u64) -> &mut Self { self.simd(0x0C).ops(&v.to_le_bytes()).ops(&v.to_le_bytes()) }
     fn trap(&mut self, d: u32, l: i64) -> &mut Self { self.op_u(0x22, d).i64c(l).ops(&[0x5A, 0x04, 0x40, 0x00, 0x0B]) }
 }
-
 fn alloc_ssa_locals(k: &Kernel, sched: &ScheduleReport, base: u32) -> Res<(Vec<Option<u32>>, u32)> {
     let mut last = vec![0usize; k.nodes.len()];
     for (step, &id) in sched.order.iter().enumerate() {
@@ -134,7 +131,6 @@ fn collect_hoisted_consts_i64(k: &Kernel, sched: &ScheduleReport) -> Vec<i64> {
     counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     counts.into_iter().filter(|&(_, cnt)| cnt >= 2).take(16).map(|(c, _)| c).collect()
 }
-
 enum DagMode<'a> { Scalar(&'a [Domain]), I64x2(&'a [(i64, u32)], u32, Vec<bool>) }
 struct DagEmit<'a> { e: &'a mut WasmBuf, k: &'a Kernel, locs: &'a [Option<u32>], mode: DagMode<'a> }
 impl<'a> DagEmit<'a> {
@@ -348,7 +344,6 @@ impl<'a> I32x4Ctx<'a> {
         Some(res)
     }
 }
-
 fn try_plan_i32x4(k: &Kernel, sched: &ScheduleReport, doms: &[Domain]) -> Option<I32x4Plan> {
     if k.outputs.is_empty()
         || k.bufs.iter().any(|b| matches!(b.access, BufAccess::LookupTable(_)) || usize::from(b.lanes) != LANES)
@@ -357,7 +352,7 @@ fn try_plan_i32x4(k: &Kernel, sched: &ScheduleReport, doms: &[Domain]) -> Option
             || matches!(k.nodes.get(id), Some(&Op::Load { mem, .. }) if k.nodes.get(mem) != Some(&Op::MemInit)))
     { return None; }
     let mut outs: Vec<_> = k.bufs.iter().filter(|b| b.access == BufAccess::MutNoAlias)
-        .map(|b| matches!(b.elem_ty, ElemTy::I32 | ElemTy::U32 | ElemTy::I64)
+        .map(|b| matches!(b.elem_ty, ElemTy::I32 | ElemTy::U32 | ElemTy::I64 | ElemTy::U64)
             .then_some((b.id, b.elem_ty, [usize::MAX; LANES]))).collect::<Option<_>>()?;
     for o in &k.outputs {
         let s = outs.iter_mut().find(|g| g.0 == o.buf)?.2.get_mut(usize::from(o.lane)).filter(|s| **s == usize::MAX)?;
@@ -365,7 +360,7 @@ fn try_plan_i32x4(k: &Kernel, sched: &ScheduleReport, doms: &[Domain]) -> Option
     }
     if outs.is_empty() || outs.iter().any(|g| g.2.contains(&usize::MAX)) { return None; }
     let mut nf = vec![false; k.nodes.len()];
-    for g in &outs { if g.1 == ElemTy::I64 { for &v in &g.2 { if let Some(s) = nf.get_mut(v) { *s = true } } } }
+    for g in &outs { if matches!(g.1, ElemTy::I64 | ElemTy::U64) { for &v in &g.2 { if let Some(s) = nf.get_mut(v) { *s = true } } } }
     for &id in sched.order.iter().rev() {
         let sl: &[NodeId] = match k.nodes.get(id).copied() {
             Some(Op::Cmp(_, a, b)) => &[a, b],
@@ -380,7 +375,7 @@ fn try_plan_i32x4(k: &Kernel, sched: &ScheduleReport, doms: &[Domain]) -> Option
         let mut ctx = I32x4Ctx { k, d: doms, nf: &nf, u, memo: Vec::new(), steps: Vec::new() };
         if let Some(outputs) = outs.iter().map(|&(buf, ty, lanes)| {
             let v = ctx.match_val(lanes)?;
-            let sgn = ty == ElemTy::I64 && {
+            let sgn = matches!(ty, ElemTy::I64 | ElemTy::U64) && {
                 let s = lanes.iter().all(|&id| doms.get(id).copied().is_some_and(Domain::fits_i32));
                 let u = lanes.iter().all(|&id| doms.get(id).copied().is_some_and(Domain::fits_u32));
                 (s || u).then_some(!u)?
@@ -406,13 +401,13 @@ impl I32x4Plan {
                         e.get(u32::from(b)).smem(s, a, h * (4 << a))
                     }
                     I32x4Op::Bin(sub, a, b) => e.get(v + a).get(v + b).simd(sub),
-                    I32x4Op::Sh(sub, a, s) => e.get(v + a).i32c(i32::from(s)).simd(sub),
+                    I32x4Op::Sh(sub, a, s) => e.get(v + a).i32c(i32::from(s & 31)).simd(sub),
                     I32x4Op::Mask01(m) => e.get(v + m).v128(0x1_0000_0001).simd(0x4E),
                     I32x4Op::Sel(mc, t, f) => e.get(v + t).get(v + f).get(v + mc).simd(0x52),
                 }.set(v + sid as u32);
             }
             for &(b, t, s, sgn) in &self.outputs {
-                if t == ElemTy::I64 {
+                if matches!(t, ElemTy::I64 | ElemTy::U64) {
                     let base = if sgn { 0xC7 } else { 0xC9 };
                     for lh in 0..2 { e.get(b.into()).get(v + s).simd(base + lh).smem(0x0B, 3, h * 32 + lh * 16); }
                 } else { e.get(b.into()).get(v + s).smem(0x0B, 2, h * 16); }
@@ -421,7 +416,250 @@ impl I32x4Plan {
         Ok(())
     }
 }
-
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarSrc { Const(u32), Buf(u8, u32) }
+enum HorizPlan {
+    Ballot {
+        slots: u8, mask: Option<ScalarSrc>, tag: ScalarSrc, cmp_ne: bool,
+        lanes: u32, out_buf: u8, out_ty: ElemTy,
+    },
+    PrefixEq { a: u8, b: u8, lanes: u32, out_buf: u8, out_ty: ElemTy },
+}
+fn clit(k: &Kernel, id: NodeId) -> Option<i64> {
+    match k.nodes.get(id).copied() { Some(Op::Const(c)) => Some(c), _ => None }
+}
+fn strip_wide_mask(k: &Kernel, mut id: NodeId, keep_bits: u64) -> NodeId {
+    for _ in 0..4 {
+        let Some(Op::BitAnd(a, b)) = k.nodes.get(id).copied() else { break };
+        let ok = |x| clit(k, x).is_some_and(|c| ((c as u64) & keep_bits) == keep_bits);
+        if ok(b) { id = a; } else if ok(a) { id = b; } else { break; }
+    }
+    id
+}
+fn pow2_bit(c: i64, limit: usize) -> Option<usize> {
+    let u = c as u64;
+    (u.is_power_of_two() && (u.trailing_zeros() as usize) < limit).then_some(u.trailing_zeros() as usize)
+}
+fn unwrap_bool(k: &Kernel, id: NodeId) -> NodeId {
+    let id = strip_wide_mask(k, id, 1);
+    match k.nodes.get(id).copied() {
+        Some(Op::Select { cond, t_val, f_val }) if clit(k, t_val) == Some(1) && clit(k, f_val) == Some(0) =>
+            strip_wide_mask(k, cond, 1),
+        _ => id,
+    }
+}
+fn collect_bit_terms(k: &Kernel, root: NodeId, n: usize) -> Option<Vec<NodeId>> {
+    let keep = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let (mut slots, mut stack) = (vec![usize::MAX; n], vec![root]);
+    while let Some(raw) = stack.pop() {
+        let id = strip_wide_mask(k, raw, keep);
+        let (bit, val) = match *k.nodes.get(id)? {
+            Op::Const(0) => continue,
+            Op::BitOr(a, b) | Op::Add(a, b) => { stack.push(a); stack.push(b); continue; }
+            Op::Shl(c, s) if usize::from(s) < n => (usize::from(s), c),
+            Op::Mul(a, b) => if let Some(bt) = clit(k, b).and_then(|v| pow2_bit(v, n)) { (bt, a) }
+                else if let Some(bt) = clit(k, a).and_then(|v| pow2_bit(v, n)) { (bt, b) } else { return None },
+            Op::Select { cond, t_val, f_val } if clit(k, f_val) == Some(0) =>
+                (clit(k, t_val).and_then(|v| pow2_bit(v, n))?, cond),
+            Op::Cmp(..) => (0, id),
+            _ => return None,
+        };
+        if *slots.get(bit)? != usize::MAX { return None; }
+        slots[bit] = unwrap_bool(k, val);
+    }
+    (!slots.contains(&usize::MAX)).then_some(slots)
+}
+fn match_scalar32(k: &Kernel, raw: NodeId, ty: ElemTy) -> Option<ScalarSrc> {
+    let id = strip_wide_mask(k, raw, if ty == ElemTy::U32 { 0xFFFF_FFFF } else { u64::MAX });
+    match *k.nodes.get(id)? {
+        Op::Const(c) => {
+            let ok = if ty == ElemTy::U32 { c >= 0 && c <= i64::from(u32::MAX) }
+                else { c >= i64::from(i32::MIN) && c <= i64::from(i32::MAX) };
+            ok.then_some(ScalarSrc::Const(c as u32))
+        }
+        Op::Load { mem, buf, lane } if k.nodes.get(mem) == Some(&Op::MemInit) => {
+            let b = k.bufs.get(usize::from(buf))?;
+            (b.access == BufAccess::ReadOnly && b.elem_ty == ty && lane < b.lanes)
+                .then_some(ScalarSrc::Buf(buf, u32::from(lane) * 4))
+        }
+        _ => None,
+    }
+}
+fn match_slot32(k: &Kernel, raw: NodeId, lane: usize, lanes: usize) -> Option<(u8, ElemTy, Option<ScalarSrc>)> {
+    let as_load = |id: NodeId| -> Option<(u8, ElemTy)> {
+        let Op::Load { mem, buf, lane: lx } = *k.nodes.get(id)? else { return None };
+        let b = k.bufs.get(usize::from(buf))?;
+        (k.nodes.get(mem) == Some(&Op::MemInit) && usize::from(lx) == lane && usize::from(b.lanes) == lanes
+            && b.access == BufAccess::ReadOnly && matches!(b.elem_ty, ElemTy::U32 | ElemTy::I32))
+            .then_some((buf, b.elem_ty))
+    };
+    if let Some((buf, ty)) = as_load(raw) { return Some((buf, ty, None)); }
+    let id = strip_wide_mask(k, raw, 0xFFFF_FFFF);
+    if let Some((buf, ElemTy::U32)) = as_load(id) { return Some((buf, ElemTy::U32, None)); }
+    let Op::BitAnd(a, b) = *k.nodes.get(id)? else { return None };
+    for (s_node, m_node) in [(a, b), (b, a)] {
+        let Some((buf, ty)) = as_load(s_node) else { continue };
+        if id != raw && ty != ElemTy::U32 { continue; }
+        if let Some(m) = match_scalar32(k, m_node, ty) {
+            return Some((buf, ty, (!matches!(m, ScalarSrc::Const(u32::MAX))).then_some(m)));
+        }
+    }
+    None
+}
+fn try_plan_ballot(k: &Kernel, out_buf: u8, out_ty: ElemTy, root: NodeId) -> Option<HorizPlan> {
+    for lanes in [16usize, 8, 4] {
+        let Some(terms) = collect_bit_terms(k, root, lanes) else { continue };
+        for swap in [false, true] {
+            let mut state: Option<(u8, ElemTy, Option<ScalarSrc>, ScalarSrc, bool)> = None;
+            let mut ok = true;
+            for (lane, &tid) in terms.iter().enumerate() {
+                let Some(Op::Cmp(ck, a, b)) = k.nodes.get(tid).copied() else { ok = false; break; };
+                if !matches!(ck, CmpKind::Eq | CmpKind::Ne) { ok = false; break; }
+                let (sl, tg) = if swap { (b, a) } else { (a, b) };
+                let Some((sbuf, sty, mask)) = match_slot32(k, sl, lane, lanes) else { ok = false; break; };
+                let Some(tag) = match_scalar32(k, tg, sty) else { ok = false; break; };
+                let cur = (sbuf, sty, mask, tag, ck == CmpKind::Ne);
+                match state {
+                    None => state = Some(cur),
+                    Some(prev) if prev == cur => {}
+                    _ => { ok = false; break; }
+                }
+            }
+            if let (true, Some((slots, _, mask, tag, cmp_ne))) = (ok, state) {
+                return Some(HorizPlan::Ballot {
+                    slots, mask, tag, cmp_ne, lanes: lanes as u32, out_buf, out_ty,
+                });
+            }
+        }
+    }
+    None
+}
+fn unwrap_inv_mask(k: &Kernel, id: NodeId, need: u64) -> Option<NodeId> {
+    let ok = |n| clit(k, n).is_some_and(|c| ((c as u64) & need) == need);
+    match *k.nodes.get(id)? {
+        Op::BitXor(a, b) if ok(b) => Some(a),
+        Op::BitXor(a, b) | Op::Sub(a, b) if ok(a) => Some(b),
+        _ => None,
+    }
+}
+fn try_plan_prefix_eq(k: &Kernel, out_buf: u8, out_ty: ElemTy, root: NodeId) -> Option<HorizPlan> {
+    let Op::Tzcnt(diff) = *k.nodes.get(strip_wide_mask(k, root, 0xFFFF_FFFF))? else { return None };
+    for lanes in [64usize, 32, 16] {
+        let low = if lanes == 64 { u64::MAX } else { (1u64 << lanes) - 1 };
+        let (mask_root, want_ck) = if lanes == 64 {
+            match unwrap_inv_mask(k, diff, u64::MAX) {
+                Some(inner) => (inner, CmpKind::Eq),
+                None => (diff, CmpKind::Ne),
+            }
+        } else {
+            let sent = 1i64 << lanes;
+            let sent_inv = match *k.nodes.get(diff)? {
+                Op::BitOr(a, b) | Op::Add(a, b) if clit(k, b) == Some(sent) => Some(a),
+                Op::BitOr(a, b) | Op::Add(a, b) if clit(k, a) == Some(sent) => Some(b),
+                _ => None,
+            };
+            if let Some(raw_inv) = sent_inv {
+                let inv = strip_wide_mask(k, raw_inv, low);
+                match unwrap_inv_mask(k, inv, low) {
+                    Some(inner) => (inner, CmpKind::Eq),
+                    None => (inv, CmpKind::Ne),
+                }
+            } else {
+                let need = low | (sent as u64);
+                let Some(inner) = unwrap_inv_mask(k, strip_wide_mask(k, diff, need), need) else { continue };
+                (inner, CmpKind::Eq)
+            }
+        };
+        let Some(terms) = collect_bit_terms(k, mask_root, lanes) else { continue };
+        let (mut ba, mut bb, mut ok) = (u8::MAX, u8::MAX, true);
+        for (lane, &tid) in terms.iter().enumerate() {
+            let Some(Op::Cmp(ck, x, y)) = k.nodes.get(tid).copied() else { ok = false; break; };
+            if ck != want_ck { ok = false; break; }
+            let (x, y) = (strip_wide_mask(k, x, 0xFF), strip_wide_mask(k, y, 0xFF));
+            let (Some(Op::Load { mem: mx, buf: bx, lane: lx }), Some(Op::Load { mem: my, buf: by, lane: ly })) =
+                (k.nodes.get(x).copied(), k.nodes.get(y).copied()) else { ok = false; break; };
+            if k.nodes.get(mx) != Some(&Op::MemInit) || k.nodes.get(my) != Some(&Op::MemInit)
+                || usize::from(lx) != lane || usize::from(ly) != lane { ok = false; break; }
+            if lane == 0 { (ba, bb) = (bx, by); }
+            else if (bx, by) != (ba, bb) && (bx, by) != (bb, ba) { ok = false; break; }
+        }
+        if ok && [ba, bb].iter().all(|&b| k.bufs.get(usize::from(b)).is_some_and(|d|
+            d.access == BufAccess::ReadOnly && d.elem_ty == ElemTy::U8 && usize::from(d.lanes) == lanes)) {
+            return Some(HorizPlan::PrefixEq { a: ba, b: bb, lanes: lanes as u32, out_buf, out_ty });
+        }
+    }
+    None
+}
+fn try_plan_horiz(k: &Kernel, sched: &ScheduleReport) -> Option<HorizPlan> {
+    if k.outputs.len() != 1 || k.bufs.iter().filter(|b| b.access == BufAccess::MutNoAlias).count() != 1
+        || k.bufs.iter().any(|b| matches!(b.access, BufAccess::LookupTable(_)))
+        || sched.order.iter().any(|&id| matches!(k.nodes.get(id), Some(Op::Store { .. } | Op::LoadLut { .. }
+            | Op::BoundsCheck { .. } | Op::Div(_, _) | Op::Rem(_, _)))
+            || matches!(k.nodes.get(id), Some(&Op::Load { mem, .. }) if k.nodes.get(mem) != Some(&Op::MemInit)))
+    { return None; }
+    let o = k.outputs[0];
+    let ob = k.bufs.get(usize::from(o.buf))?;
+    if ob.access != BufAccess::MutNoAlias || ob.lanes != 1 || o.lane != 0
+        || !matches!(ob.elem_ty, ElemTy::U32 | ElemTy::I32 | ElemTy::U64 | ElemTy::I64)
+    { return None; }
+    try_plan_prefix_eq(k, ob.id, ob.elem_ty, o.val).or_else(|| try_plan_ballot(k, ob.id, ob.elem_ty, o.val))
+}
+impl HorizPlan {
+    fn extra_v128_locals(&self) -> u32 {
+        match *self {
+            Self::Ballot { lanes, mask, .. } if lanes > 4 => 1 + u32::from(mask.is_some()),
+            _ => 0,
+        }
+    }
+    fn emit_splat(e: &mut WasmBuf, src: ScalarSrc) {
+        match src {
+            ScalarSrc::Const(v) => e.i32c(v as i32).simd(0x11),
+            ScalarSrc::Buf(b, off) => e.get(u32::from(b)).op_u(0x28, 2).uleb(off).simd(0x11),
+        };
+    }
+    fn emit(&self, e: &mut WasmBuf, vbase: u32) -> Res<()> {
+        match *self {
+            Self::Ballot { slots, mask, tag, cmp_ne, lanes, out_buf, out_ty } => {
+                let cache = lanes > 4;
+                if cache {
+                    Self::emit_splat(e, tag);
+                    e.set(vbase);
+                    if let Some(m) = mask {
+                        Self::emit_splat(e, m);
+                        e.set(vbase + 1);
+                    }
+                }
+                e.get(u32::from(out_buf));
+                for chunk in 0..(lanes / 4) {
+                    e.get(u32::from(slots)).smem(0x00, 2, chunk * 16);
+                    if let Some(m) = mask {
+                        if cache { e.get(vbase + 1); } else { Self::emit_splat(e, m); }
+                        e.simd(0x4E);
+                    }
+                    if cache { e.get(vbase); } else { Self::emit_splat(e, tag); }
+                    e.simd(if cmp_ne { 0x38 } else { 0x37 }).simd(0xA4);
+                    if chunk > 0 { e.i32c((chunk * 4) as i32).op(0x74).op(0x72); }
+                }
+                if matches!(out_ty, ElemTy::U32 | ElemTy::I32) { e.op_u(0x36, 2).uleb(0); }
+                else { e.op(0xAD).op_u(0x37, 3).uleb(0); }
+            }
+            Self::PrefixEq { a, b, lanes, out_buf, out_ty } => {
+                e.get(u32::from(out_buf));
+                for chunk in 0..(lanes / 16) {
+                    let off = chunk * 16;
+                    e.get(u32::from(a)).smem(0x00, 0, off);
+                    e.get(u32::from(b)).smem(0x00, 0, off);
+                    e.simd(0x23).simd(0x64).op(0xAD);
+                    if chunk > 0 { e.i64c(i64::from(off)).op(0x86).op(0x84); }
+                }
+                e.i64c(-1).op(0x85);
+                if lanes < 64 { e.i64c(1i64 << lanes).op(0x84); }
+                e.op(0x7A).mem(out_ty, 0, true);
+            }
+        }
+        Ok(())
+    }
+}
 fn finish_body(cnt: u32, ty: u8, code: &[u8]) -> Vec<u8> {
     let mut b = WasmBuf::default();
     if cnt > 0 { b.op(1).uleb(cnt).op(ty) } else { b.op(0) }.ops(code).op(0x0B);
@@ -447,6 +685,11 @@ fn lower_kernel_pair(k: &Kernel, sched: &ScheduleReport, doms: &[Domain], single
         plan.emit_both(&mut sf, n_loc)?;
         plan.emit_consts(&mut bf, n_loc + 1);
         emit_batch_loop(&mut bf, k, 1, |e| plan.emit_both(e, n_loc + 1))?;
+        (finish_body(nv, 0x7B, &sf.0), finish_body(nv, 0x7B, &bf.0), WasmVectorMode::HorizontalI32x4)
+    } else if let Some(plan) = try_plan_horiz(k, sched) {
+        let nv = plan.extra_v128_locals();
+        plan.emit(&mut sf, n_loc)?;
+        emit_batch_loop(&mut bf, k, 1, |e| plan.emit(e, n_loc + 1))?;
         (finish_body(nv, 0x7B, &sf.0), finish_body(nv, 0x7B, &bf.0), WasmVectorMode::HorizontalI32x4)
     } else {
         let (sl, sn) = alloc_ssa_locals(k, sched, n_loc)?;
@@ -520,7 +763,6 @@ pub fn compile_kernels_wasm_with_memory(ks: &[Kernel], b: RegBudget, imp: bool) 
 pub fn compile_kernels_wasm(ks: &[Kernel], b: RegBudget) -> Res<(Vec<u8>, WasmSummary)> {
     compile_kernels_wasm_with_memory(ks, b, false)
 }
-
 struct WasmReader<'a> { b: &'a [u8], p: usize }
 impl<'a> WasmReader<'a> {
     fn byte(&mut self) -> Res<u8> {
@@ -539,7 +781,7 @@ impl<'a> WasmReader<'a> {
         for _ in 0..max {
             let b = self.byte()?;
             if u32_chk && sh == 28 && (b & 0xF0) != 0 { return Err(werr("wasm uleb32 overflow")); }
-            if u32_chk { val |= u32::from(b & 0x7F) << sh; }
+            if u32_chk { val |= u32::from(b & 0x7F) << (sh & 31); }
             sh += 7;
             if (b & 0x80) == 0 { return Ok(val); }
         }
@@ -609,69 +851,166 @@ fn verify_code_body(body: &[u8], func_count: usize, tot: &mut usize, simd: &mut 
     if depth != 0 { return Err(werr("wasm unbalanced block/loop/if without closing end")); }
     Ok(())
 }
+struct WasmVerifyState {
+    nt: usize, nf: usize, nm: usize, nc: usize, mp: u32, imp: bool,
+    tot: usize, simd: usize, div: usize, exports: Vec<WasmExport>,
+}
+fn verify_wasm_section(sid: u8, payload: &[u8], st: &mut WasmVerifyState) -> Res<()> {
+    let mut r = WasmReader { b: payload, p: 0 };
+    match sid {
+        1 => {
+            st.nt = r.uleb()? as usize;
+            (0..st.nt).try_for_each(|_| if r.byte()? != 0x60 { Err(werr("wasm bad functype")) }
+                else { (0..2).try_for_each(|_| r.vtys()) })?;
+        }
+        2 | 5 => {
+            let n = r.uleb()? as usize;
+            if sid == 5 && (st.imp || n == 0) { return Err(werr("wasm invalid memory section")); }
+            for _ in 0..n {
+                if sid == 2 && (r.name()? != "env" || r.name()? != "memory" || r.byte()? != 2) {
+                    return Err(werr("wasm import section only permits env.memory"));
+                }
+                let p = r.mem_limits()?;
+                if st.nm == 0 { st.mp = p; }
+                st.nm += 1;
+            }
+            st.imp |= sid == 2 && n > 0;
+        }
+        3 => {
+            st.nf = r.uleb()? as usize;
+            (0..st.nf).try_for_each(|_| {
+                if (r.uleb()? as usize) < st.nt { Ok(()) } else { Err(werr("func type OOB")) }
+            })?;
+        }
+        7 => for _ in 0..r.uleb()? {
+            let (name, k, i) = (r.name()?, r.byte()?, r.uleb()?);
+            let ok = (k == 0 && (i as usize) < st.nf)
+                || (k == 2 && (i as usize) < st.nm)
+                || matches!(k, 1 | 3);
+            if !ok { return Err(werr("wasm export index out of range")); }
+            st.exports.push(WasmExport { name, kind: k, index: i });
+        },
+        10 => {
+            st.nc = r.uleb()? as usize;
+            if st.nc != st.nf { return Err(werr("wasm code body count mismatches functions")); }
+            for _ in 0..st.nc {
+                let blen = r.uleb()? as usize;
+                let body = r.slice(blen, "wasm code body truncated")?;
+                verify_code_body(body, st.nf, &mut st.tot, &mut st.simd, &mut st.div)?;
+            }
+        }
+        0 => r.p = payload.len(),
+        _ => return Err(werr(format!("wasm unexpected section id {sid}"))),
+    }
+    if r.p != payload.len() { return Err(werr("wasm section payload length mismatch")); }
+    Ok(())
+}
 pub fn verify_wasm_module(bytes: &[u8]) -> Res<WasmSummary> {
     if bytes.get(0..8) != Some(&WASM_MAGIC_VERSION) { return Err(werr("bad wasm magic or version")); }
-    let mut top = WasmReader { b: bytes, p: 8 };
-    let (mut prev, mut nt, mut nf, mut nm, mut nc, mut mp, mut imp) = (0u8, 0, 0, 0, 0, 0u32, false);
-    let (mut tot, mut simd, mut div, mut exports) = (0, 0, 0, Vec::new());
+    let (mut top, mut prev) = (WasmReader { b: bytes, p: 8 }, 0u8);
+    let mut st = WasmVerifyState {
+        nt: 0, nf: 0, nm: 0, nc: 0, mp: 0, imp: false, tot: 0, simd: 0, div: 0, exports: Vec::new(),
+    };
     while top.p < bytes.len() {
         let (sid, slen) = (top.byte()?, top.uleb()? as usize);
-        if sid != 0 && (sid <= prev || sid > 12) { return Err(werr("wasm out-of-order or duplicate section id")); }
+        if sid != 0 && (sid <= prev || sid > 12) {
+            return Err(werr("wasm out-of-order or duplicate section id"));
+        }
         if sid != 0 { prev = sid; }
         let payload = top.slice(slen, "wasm section truncated")?;
-        let mut r = WasmReader { b: payload, p: 0 };
-        match sid {
-            1 => {
-                nt = r.uleb()? as usize;
-                (0..nt).try_for_each(|_| if r.byte()? != 0x60 { Err(werr("wasm bad functype")) }
-                    else { (0..2).try_for_each(|_| r.vtys()) })?;
-            }
-            2 | 5 => {
-                let n = r.uleb()? as usize;
-                if sid == 5 && (imp || n == 0) { return Err(werr("wasm invalid memory section")); }
-                for _ in 0..n {
-                    if sid == 2 && (r.name()? != "env" || r.name()? != "memory" || r.byte()? != 2) {
-                        return Err(werr("wasm import section only permits env.memory"));
-                    }
-                    let p = r.mem_limits()?;
-                    if nm == 0 { mp = p; }
-                    nm += 1;
-                }
-                imp |= sid == 2 && n > 0;
-            }
-            3 => {
-                nf = r.uleb()? as usize;
-                (0..nf).try_for_each(|_| if (r.uleb()? as usize) < nt { Ok(()) } else { Err(werr("func type OOB")) })?;
-            }
-            7 => for _ in 0..r.uleb()? {
-                let (name, k, i) = (r.name()?, r.byte()?, r.uleb()?);
-                if !((k == 0 && (i as usize) < nf) || (k == 2 && (i as usize) < nm) || matches!(k, 1 | 3)) {
-                    return Err(werr("wasm export index out of range"));
-                }
-                exports.push(WasmExport { name, kind: k, index: i });
-            },
-            10 => {
-                nc = r.uleb()? as usize;
-                if nc != nf { return Err(werr("wasm code body count mismatches functions")); }
-                for _ in 0..nc {
-                    let blen = r.uleb()? as usize;
-                    verify_code_body(r.slice(blen, "wasm code body truncated")?, nf, &mut tot, &mut simd, &mut div)?;
-                }
-            }
-            0 => r.p = payload.len(),
-            _ => return Err(werr(format!("wasm unexpected section id {sid}"))),
-        }
-        if r.p != payload.len() { return Err(werr("wasm section payload length mismatch")); }
+        verify_wasm_section(sid, payload, &mut st)?;
     }
-    if nt == 0 || nf == 0 || nm == 0 || nc != nf { return Err(werr("wasm module missing mandatory section")); }
-    if !imp && !exports.iter().any(|e| e.kind == 2 && e.name == "memory") { return Err(werr("wasm no memory export")); }
+    if st.nt == 0 || st.nf == 0 || st.nm == 0 || st.nc != st.nf {
+        return Err(werr("wasm module missing mandatory section"));
+    }
+    if !st.imp && !st.exports.iter().any(|e| e.kind == 2 && e.name == "memory") {
+        return Err(werr("wasm no memory export"));
+    }
     Ok(WasmSummary {
-        type_count: nt, func_count: nf, mem_min_pages: mp, exports, code_body_count: nc, total_insns: tot,
-        simd_insns: simd, div_rem_insns: div, has_simd128: simd > 0, imports_memory: imp,
+        type_count: st.nt, func_count: st.nf, mem_min_pages: st.mp, exports: st.exports,
+        code_body_count: st.nc, total_insns: st.tot, simd_insns: st.simd, div_rem_insns: st.div,
+        has_simd128: st.simd > 0, imports_memory: st.imp,
     })
 }
 pub fn verify_wasm_module_with_opts(bytes: &[u8], imp: bool) -> Res<WasmSummary> {
     let s = verify_wasm_module(bytes)?;
     if s.imports_memory == imp { Ok(s) }
     else { Err(werr(if imp { "wasm expected imported env.memory" } else { "wasm unexpectedly imported memory" })) }
+}
+#[cfg(test)]
+mod horiz_tests {
+    use super::*;
+    use std::process::Command;
+    fn run_node(wasm: &[u8], script: &str) -> String {
+        let p = std::env::temp_dir().join(format!("zcc_wasm_horiz_{}.wasm", std::process::id()));
+        std::fs::write(&p, wasm).expect("write wasm");
+        let out = Command::new("node").args(["-e", script]).arg(&p).output().expect("run node");
+        let _ = std::fs::remove_file(&p);
+        assert!(out.status.success(), "node failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+    #[test]
+    fn wasm_simd128_horiz_ballot_and_prefix_eq_live_node() {
+        let mut js = String::from(
+            "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));\
+             const e=new WebAssembly.Instance(m).exports;const u8=new Uint8Array(e.memory.buffer);\
+             const u32=new Uint32Array(e.memory.buffer);const out=[];",
+        );
+        let mut ks = Vec::new();
+        for l in [4usize, 8, 16] {
+            let src = format!(
+                "pub fn ballot_{l}(slots: &[u32; {l}], mask: &[u32; 1], tag: &[u32; 1], out_m: &mut [u32; 1]) {{\
+                 let (m, t) = (mask[0], tag[0]); let mut b = 0u32;\
+                 for k in 0..{l}usize {{ b |= (((slots[k] & m) == t) as u32) << k; }}\
+                 out_m[0] = b; }}"
+            );
+            let k = parse_rust_kernel(&src).expect("parse ballot");
+            let cw = compile_kernel_wasm(&k, RegBudget::default()).expect("compile ballot");
+            assert_eq!(cw.vector_mode, WasmVectorMode::HorizontalI32x4);
+            assert!(cw.summary.has_simd128 && cw.summary.simd_insns >= 4);
+            ks.push(k);
+            js.push_str(&format!(
+                "{{const L={l},nb=L+2,sb=0,mb=4096,tb=8192,ob=12288;\
+                 for(let b=0;b<nb;b++){{const mv=0xFF00FF00>>>0,tv=(0xA5005A00+(b<<8))>>>0;\
+                  u32[(mb>>2)+b]=mv;u32[(tb>>2)+b]=tv;let exp=0;\
+                  for(let i=0;i<L;i++){{const hit=(b===nb-1)||(b>0&&b-1===i);\
+                   const v=hit?(tv|0x00120034):((tv^0x01000000)>>>0);\
+                   u32[(sb>>2)+b*L+i]=v>>>0;if(((v&mv)>>>0)===tv)exp|=(1<<i);}}\
+                  e.zero_cc_ballot_{l}(sb+b*L*4,mb+b*4,tb+b*4,ob+b*4);\
+                  if(u32[(ob>>2)+b]!==(exp>>>0))throw new Error('s_ballot_'+L+'_'+b);}}\
+                 u32.fill(0,ob>>2,(ob>>2)+nb);e.zero_cc_ballot_{l}_batch(sb,mb,tb,ob,nb);\
+                 for(let b=0;b<nb;b++){{const exp=b===0?0:(b===nb-1?((1<<L)-1):(1<<(b-1)));\
+                  if(u32[(ob>>2)+b]!==(exp>>>0))throw new Error('b_ballot_'+L+'_'+b);}}out.push('B'+L);}}"
+            ));
+        }
+        for l in [16usize, 32, 64] {
+            let (ty, tail) = if l < 64 {
+                ("u32", format!("let d = ((!eq) as u64) | (1u64 << {l}); out_n[0] = d.trailing_zeros() as u32;"))
+            } else {
+                ("u64", "out_n[0] = (!eq).trailing_zeros() as u32;".to_string())
+            };
+            let src = format!(
+                "pub fn pre_{l}(a: &[u8; {l}], b: &[u8; {l}], out_n: &mut [u32; 1]) {{\
+                 let mut eq = 0{ty}; for k in 0..{l}usize {{ eq |= ((a[k] == b[k]) as {ty}) << k; }} {tail} }}"
+            );
+            let k = parse_rust_kernel(&src).expect("parse prefix_eq");
+            let cw = compile_kernel_wasm(&k, RegBudget::default()).expect("compile prefix_eq");
+            assert_eq!(cw.vector_mode, WasmVectorMode::HorizontalI32x4);
+            assert!(cw.summary.has_simd128 && cw.summary.simd_insns >= 4);
+            ks.push(k);
+            js.push_str(&format!(
+                "{{const L={l},nb=L+1,ab=16384,bb=32768,ob=49152;\
+                 for(let c=0;c<nb;c++){{for(let i=0;i<L;i++){{const v=(i*17+c)&255;\
+                   u8[ab+c*L+i]=v;u8[bb+c*L+i]=i===c?(v^0xFF):v;}}\
+                  e.zero_cc_pre_{l}(ab+c*L,bb+c*L,ob+c*4);\
+                  if(u32[(ob>>2)+c]!==c)throw new Error('s_pre_'+L+'_'+c+'='+u32[(ob>>2)+c]);}}\
+                 u32.fill(0,ob>>2,(ob>>2)+nb);e.zero_cc_pre_{l}_batch(ab,bb,ob,nb);\
+                 for(let c=0;c<nb;c++){{if(u32[(ob>>2)+c]!==c)throw new Error('b_pre_'+L+'_'+c);}}out.push('P'+L);}}"
+            ));
+        }
+        js.push_str("console.log(out.join(','));");
+        let (bytes, sum) = compile_kernels_wasm(&ks, RegBudget::default()).expect("compile combined wasm");
+        assert!(sum.has_simd128 && sum.func_count == 12);
+        assert_eq!(run_node(&bytes, &js), "B4,B8,B16,P16,P32,P64");
+    }
 }

@@ -19,7 +19,6 @@ fn b8_err(m: &str) -> CompileError { CompileError::BackendError(m.into()) }
 fn put<T>(v: &mut [T], i: usize, x: T) { if let Some(s) = v.get_mut(i) { *s = x } }
 fn clr(flags: &mut [bool], id: usize) -> bool { flags.get_mut(id).is_some_and(|m| std::mem::replace(m, false)) }
 fn bump(n: &mut usize) -> usize { std::mem::replace(n, n.saturating_add(1)) }
-fn dec0(x: &mut usize) -> bool { std::mem::replace(x, x.saturating_sub(1)) <= 1 }
 fn sym_c(k: &Kernel, i: usize) -> Option<u64> { if let &Op::Const(c) = k.nodes.get(i)? { Some(c as _) } else { None } }
 fn pw<T>(a: usize, b: usize, mut f: impl FnMut(usize) -> Option<T>) -> Option<(usize, T)> {
     f(b).map(|v| (a, v)).or_else(|| f(a).map(|v| (b, v))) }
@@ -65,42 +64,67 @@ pub(crate) struct Batch8Plan {
     vreg_phys: Vec<Option<u8>>, steps: Vec<Step>, pub(crate) fastpath: Option<B8FastPath>, }
 fn analyze_bool_masks(k: &Kernel, sched: &ScheduleReport) -> Vec<bool> {
     let (is01, mut ok) = (|x| matches!(k.nodes.get(x), Some(Op::Const(0 | 1))), vec![false; k.nodes.len()]);
-    for &id in &sched.order { ok[id] = match k.nodes.get(id).copied() {
-        Some(Op::Cmp(..)) => true,
-        Some(Op::BitAnd(a, b) | Op::BitOr(a, b)) => ok[a] && ok[b],
-        Some(Op::Select { t_val: t, f_val: f, .. }) => (ok[t] || is01(t)) && (ok[f] || is01(f)),
-        _ => false, }}
+    let g = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
+    for &id in &sched.order {
+        let val = match k.nodes.get(id).copied() {
+            Some(Op::Cmp(..)) => true,
+            Some(Op::BitAnd(a, b) | Op::BitOr(a, b)) => g(&ok, a) && g(&ok, b),
+            Some(Op::Select { t_val: t, f_val: f, .. }) => (g(&ok, t) || is01(t)) && (g(&ok, f) || is01(f)),
+            _ => false,
+        };
+        put(&mut ok, id, val);
+    }
     for o in &k.outputs { clr(&mut ok, o.val); }
     while sched.order.iter().fold(false, |chg, &id| chg | match k.nodes.get(id).copied() {
-        Some(Op::BitAnd(a, b) | Op::BitOr(a, b)) if ok[id] => (!ok[a] || !ok[b]) && clr(&mut ok, id),
-        Some(Op::Select { t_val: t, f_val: f, .. }) if ok[id] =>
-            ((!is01(t) && !ok[t]) || (!is01(f) && !ok[f])) && clr(&mut ok, id),
+        Some(Op::BitAnd(a, b) | Op::BitOr(a, b)) if g(&ok, id) => (!g(&ok, a) || !g(&ok, b)) && clr(&mut ok, id),
+        Some(Op::Select { t_val: t, f_val: f, .. }) if g(&ok, id) =>
+            ((!is01(t) && !g(&ok, t)) || (!is01(f) && !g(&ok, f))) && clr(&mut ok, id),
         Some(Op::Select { t_val: t, f_val: f, .. }) => clr(&mut ok, t) | clr(&mut ok, f),
-        Some(op) => op.children().0[..op.children().1].iter().fold(false, |c, &kid| c | clr(&mut ok, kid)),
+        Some(op) => op.children().0.get(..op.children().1).unwrap_or(&[]).iter().fold(false, |c, &kid| c | clr(&mut ok, kid)),
         None => false, }) {}
     ok }
 fn analyze_demanded_lo32(k: &Kernel, sched: &ScheduleReport) -> Vec<bool> {
     let (mut hi, u32c) = (vec![false; k.nodes.len()], |x| sym_c(k, x).is_some_and(|c| c <= u32::MAX as u64));
+    let g = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
     for o in &k.outputs {
         if k.bufs.get(o.buf as usize).map_or(true, |b| is64(b.elem_ty)) { put(&mut hi, o.val, true) }}
-    for &id in sched.order.iter().rev() { match (k.nodes.get(id).copied(), hi[id]) {
-        (Some(Op::BitAnd(a, b)), true) => (hi[a], hi[b]) = (hi[a] | !u32c(b), hi[b] | !u32c(a)),
-        (Some(Op::Shl(a, 0..=31) | Op::ShlVar(a, _)), true)
-        | (Some(Op::Ushr(a, _) | Op::Shr(a, _) | Op::Popcnt(a) | Op::Tzcnt(a) | Op::ShrVarU(a, _)), _) => hi[a] = true,
-        (Some(Op::Select { cond, t_val: t, f_val: f }), n) => (hi[cond], hi[t], hi[f]) = (true, hi[t] | n, hi[f] | n),
-        (Some(Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::BitOr(a, b) | Op::BitXor(a, b)), true)
-        | (Some(Op::Cmp(_, a, b)), _) => (hi[a], hi[b]) = (true, true),
-        _ => {} }}
+    for &id in sched.order.iter().rev() {
+        let cur = g(&hi, id);
+        match (k.nodes.get(id).copied(), cur) {
+            (Some(Op::BitAnd(a, b)), true) => {
+                let (ha, hb) = (g(&hi, a) | !u32c(b), g(&hi, b) | !u32c(a));
+                put(&mut hi, a, ha);
+                put(&mut hi, b, hb);
+            }
+            (Some(Op::Shl(a, 0..=31) | Op::ShlVar(a, _)), true)
+            | (Some(Op::Ushr(a, _) | Op::Shr(a, _) | Op::Popcnt(a) | Op::Tzcnt(a) | Op::ShrVarU(a, _)), _) => {
+                put(&mut hi, a, true);
+            }
+            (Some(Op::Select { cond, t_val: t, f_val: f }), n) => {
+                let (ht, hf) = (g(&hi, t) | n, g(&hi, f) | n);
+                put(&mut hi, cond, true);
+                put(&mut hi, t, ht);
+                put(&mut hi, f, hf);
+            }
+            (Some(Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::BitOr(a, b) | Op::BitXor(a, b)), true)
+            | (Some(Op::Cmp(_, a, b)), _) => {
+                put(&mut hi, a, true);
+                put(&mut hi, b, true);
+            }
+            _ => {}
+        }
+    }
     hi.into_iter().map(|h| !h).collect() }
 fn find_fused_barrett_muls(k: &Kernel, sched: &ScheduleReport, dm: &[Domain]) -> Vec<bool> {
     let (mut uses, mut skip) = (vec![0usize; k.nodes.len()], vec![false; k.nodes.len()]);
     for (ks, n) in sched.order.iter().filter_map(|&id| k.nodes.get(id).copied().map(Op::children)) {
-        for &kid in &ks[..n] { if let Some(u) = uses.get_mut(kid) { *u += 1 } } }
+        for &kid in ks.get(..n).unwrap_or(&[]) { if let Some(u) = uses.get_mut(kid) { *u += 1 } } }
     for o in &k.outputs { if let Some(u) = uses.get_mut(o.val) { *u += 1 } }
     for &id in &sched.order {
         let Some(&Op::Shr(a, 32..) | &Op::Ushr(a, 32..)) = k.nodes.get(id) else { continue };
-        let Some(&Op::Mul(x, c)) = k.nodes.get(a).filter(|_| uses[a] == 1 && dm[a].is_nonneg()) else { continue };
-        if pc32(k, x, c).is_some_and(|(v, _)| dm[v].is_nonneg()) { skip[a] = true } }
+        let nonneg_a = dm.get(a).is_some_and(|d| d.is_nonneg());
+        let Some(&Op::Mul(x, c)) = k.nodes.get(a).filter(|_| uses.get(a).copied() == Some(1) && nonneg_a) else { continue };
+        if pc32(k, x, c).is_some_and(|(v, _)| dm.get(v).is_some_and(|d| d.is_nonneg())) { put(&mut skip, a, true) } }
     skip }
 struct B8Builder<'a> {
     k: &'a Kernel, dm: &'a [Domain], ism: &'a [bool], dlo: &'a [bool],
@@ -350,72 +374,197 @@ impl<'a> B8Builder<'a> {
         put(&mut self.vals, id, Some(val));
         Some(()) } }
 type B8RegAlloc = (Vec<Option<u8>>, Vec<(u8, u32)>);
+fn b8_alloc_step_defs(
+    i: usize, st: Step, last_use: &[usize],
+    free: &mut Vec<u8>, active: &mut Vec<(usize, u8)>,
+    phys: &mut [Option<u8>], used_mask: &mut u16,
+) -> Option<()> {
+    let (defs, nd) = st.defs();
+    for &d in &defs[..nd] {
+        let r = free.pop()?;
+        (*used_mask, phys[d]) = (*used_mask | (1u16 << r), Some(r));
+        if last_use[d] > i { active.push((d, r)); } else { free.push(r); }
+    }
+    Some(())
+}
+fn b8_record_uses(i: usize, st: Step, next_v: usize, last_use: &mut [usize], uses: &mut [usize]) {
+    let (us, nu) = st.uses();
+    for &u in &us[..nu] {
+        if u < next_v { (last_use[u], uses[u]) = (i, uses[u] + 1); }
+    }
+}
 fn alloc_regs(steps: &[Step], consts: &[(usize, u32)], next_v: usize, max_vecs: usize) -> Option<B8RegAlloc> {
     let (mut last_use, mut uses) = (vec![0usize; next_v], vec![0usize; next_v]);
-    for (i, st) in steps.iter().enumerate() {
-        let (us, nu) = st.uses();
-        for &u in &us[..nu] { if u < next_v { (last_use[u], uses[u]) = (i, uses[u] + 1) } } }
+    for (i, &st) in steps.iter().enumerate() { b8_record_uses(i, st, next_v, &mut last_use, &mut uses); }
     let pool = max_vecs.min(13) as u8;
     let (mut free, mut active): (Vec<u8>, Vec<(usize, u8)>) = ((0..pool).rev().collect(), Vec::new());
     let (mut phys, mut used_mask) = (vec![None; next_v], 0u16);
     let expire = |act: &mut Vec<(usize, u8)>, fr: &mut Vec<u8>, s: usize| act.retain(|&(av, ar)| {
-        if last_use[av] <= s { fr.push(ar) }
-        last_use[av] > s });
-    for (i, st) in steps.iter().enumerate() {
+        if last_use[av] <= s { fr.push(ar); }
+        last_use[av] > s
+    });
+    for (i, &st) in steps.iter().enumerate() {
         if st.reuse_dying() { expire(&mut active, &mut free, i); }
-        let (defs, nd) = st.defs();
-        for &d in &defs[..nd] {
-            let r = free.pop()?;
-            (used_mask, phys[d]) = (used_mask | (1u16 << r), Some(r));
-            if last_use[d] > i { active.push((d, r)) } else { free.push(r) } }
-        if !st.reuse_dying() { expire(&mut active, &mut free, i);}}
+        b8_alloc_step_defs(i, st, &last_use, &mut free, &mut active, &mut phys, &mut used_mask)?;
+        if !st.reuse_dying() { expire(&mut active, &mut free, i); }
+    }
     let mut ranked: Vec<_> = consts.iter().filter(|&&(v, _)| uses.get(v).copied().unwrap_or(0) > 0)
         .map(|&(v, c)| (v, c, uses[v])).collect();
     ranked.sort_by_key(|&(_, c, u)| (std::cmp::Reverse(u), c));
     let hoisted = (0..pool).filter(|&r| (used_mask & (1u16 << r)) == 0).zip(ranked).map(|(r, (v, c, _))| {
         phys[v] = Some(r);
-        (r, c) }).collect();
-    Some((phys, hoisted)) }
+        (r, c)
+    }).collect();
+    Some((phys, hoisted))
+}
+fn dec_counts_zero_mask8(
+    counts: &[u32; 8], out_counts: &mut [u32; 8], out_mask: &mut [u32; 1],
+) {
+    let mut mask = 0u32;
+    for k in 0..8usize {
+        let c = counts[k];
+        let nz = c > 0;
+        let is1 = c == 1;
+        out_counts[k] = c.wrapping_sub(nz as u32);
+        mask |= (is1 as u32) << (k as u32);
+    }
+    out_mask[0] = mask;
+}
+fn pick_min_ready_lane8(
+    keys: &[u64; 8], cur_best: &[u64; 1], cur_idx: &[u32; 1], base_idx: &[u32; 1],
+    out_best: &mut [u64; 1], out_idx: &mut [u32; 1],
+) {
+    let mut best = cur_best[0];
+    let mut bidx = cur_idx[0];
+    let base = base_idx[0];
+    for k in 0..8usize {
+        let c = keys[k];
+        let lt = c < best;
+        let m = 0u64.wrapping_sub(lt as u64);
+        let m32 = 0u32.wrapping_sub(lt as u32);
+        let idx = base.wrapping_add(k as u32);
+        best = (c & m) | (best & !m);
+        bidx = (idx & m32) | (bidx & !m32);
+    }
+    out_best[0] = best;
+    out_idx[0] = bidx;
+}
+fn pack_ready_key(
+    steps: &[Step], uuses: &[Vec<usize>], rem_u: &[u32], su: &[usize], u: usize, mode: usize,
+) -> u64 {
+    let Some(&st) = steps.get(u) else { return u64::MAX };
+    let (ds, nd) = st.defs();
+    let live_defs = ds.get(..nd).unwrap_or(&[]).iter()
+        .filter(|&&d| rem_u.get(d).copied().unwrap_or(0) > 0).count() as i64;
+    let dead_uses = uuses.get(u).map_or(0, |uu| {
+        uu.iter().filter(|&&v| rem_u.get(v).copied() == Some(1)).count()
+    }) as i64;
+    let dl_b = (live_defs - dead_uses + 128).max(0) as u64;
+    let ld = u64::from(matches!(st, Step::LdN(..) | Step::Ld64(..)));
+    let su16 = (su.get(u).copied().unwrap_or(1).min(65535)) as u64;
+    let inv16 = 65535u64 - su16;
+    let u16v = (u.min(65535)) as u64;
+    match mode & 3 {
+        0 => (dl_b << 33) | (ld << 32) | (inv16 << 16) | u16v,
+        1 => (dl_b << 33) | (ld << 32) | (su16 << 16) | u16v,
+        2 => (dl_b << 33) | (inv16 << 17) | (ld << 16) | u16v,
+        _ => (dl_b << 33) | (ld << 32) | (inv16 << 16) | (65535u64 - u16v),
+    }
+}
+fn add_b8_step_deps(
+    i: usize, st: Step, defs: &[Option<usize>],
+    deps: &mut [Vec<usize>], cons: &mut [Vec<usize>],
+    uuses: &mut [Vec<usize>], base_u: &mut [u32], su: &mut [usize],
+) {
+    let (us, nu) = st.uses();
+    for &v in us.get(..nu).unwrap_or(&[]) {
+        if let Some(ds) = defs.get(v).copied().flatten() {
+            if let Some(uu) = uuses.get_mut(i) { if !uu.contains(&v) { uu.push(v); } }
+            if let Some(dp) = deps.get_mut(i) { if !dp.contains(&ds) { dp.push(ds); } }
+        }
+    }
+    let mut w: Vec<_> = deps.get(i).map_or_else(Vec::new, |dp| {
+        dp.iter().map(|&d| su.get(d).copied().unwrap_or(1)).collect()
+    });
+    w.sort_unstable_by(|a, b| b.cmp(a));
+    if let Some(sl) = su.get_mut(i) {
+        *sl = w.iter().enumerate().fold(1usize, |acc, (j, &s)| acc.max(s + j));
+    }
+    if let Some(uu) = uuses.get(i) {
+        for &v in uu { if let Some(bu) = base_u.get_mut(v) { *bu += 1; } }
+    }
+    if let Some(dp) = deps.get(i) {
+        for &d in dp { if let Some(cs) = cons.get_mut(d) { cs.push(i); } }
+    }
+}
+fn update_b8_live_peak(st: Step, uuse: &[usize], rem_u: &[u32], live: &mut usize, peak: &mut usize) {
+    let (ds, nd) = st.defs();
+    let kl = uuse.iter().filter(|&&v| rem_u.get(v).copied() == Some(1)).count();
+    let cand_pk = if st.reuse_dying() { live.saturating_sub(kl) + nd } else { *live + nd };
+    *peak = (*peak).max(cand_pk);
+    *live += ds.get(..nd).unwrap_or(&[]).iter().filter(|&&d| rem_u.get(d).copied().unwrap_or(0) > 0).count();
+}
 fn schedule_b8_steps(steps: &[Step], next_v: usize) -> Vec<Step> {
     let ns = steps.len();
     if ns <= 2 { return steps.to_vec(); }
     let defs = b8_def_map(steps, next_v);
     let (mut deps, mut cons, mut uuses) = (vec![Vec::new(); ns], vec![Vec::new(); ns], vec![Vec::new(); ns]);
-    let (mut base_u, mut su) = (vec![0usize; next_v], vec![1usize; ns]);
-    for (i, st) in steps.iter().enumerate() {
-        let (us, nu) = st.uses();
-        for &v in &us[..nu] { if let Some(ds) = defs.get(v).copied().flatten() {
-            if !uuses[i].contains(&v) { uuses[i].push(v) }
-            if !deps[i].contains(&ds) { deps[i].push(ds) } }}
-        let mut w: Vec<_> = deps[i].iter().map(|&d| su[d]).collect();
-        w.sort_unstable_by(|a, b| b.cmp(a));
-        su[i] = w.iter().enumerate().fold(1usize, |acc, (j, &s)| acc.max(s + j));
-        for &v in &uuses[i] { base_u[v] += 1 }
-        for &d in &deps[i] { cons[d].push(i) } }
+    let (mut base_u, mut su) = (vec![0u32; next_v], vec![1usize; ns]);
+    for (i, &st) in steps.iter().enumerate() {
+        add_b8_step_deps(i, st, &defs, &mut deps, &mut cons, &mut uuses, &mut base_u, &mut su);
+    }
     let (mut best_order, mut best_peak) = (Vec::new(), usize::MAX);
     for mode in 0..4usize {
-        let (mut rem_d, mut rem_u) = (deps.iter().map(Vec::len).collect::<Vec<_>>(), base_u.clone());
-        let mut ready: Vec<_> = (0..ns).filter(|&i| rem_d[i] == 0).collect();
+        let mut rem_d: Vec<u32> = deps.iter().map(|v| v.len() as u32).collect();
+        let mut rem_u = base_u.clone();
+        let mut ready: Vec<_> = (0..ns).filter(|&i| rem_d.get(i).copied() == Some(0)).collect();
         let (mut order, mut live, mut peak) = (Vec::with_capacity(ns), 0usize, 0usize);
-        while let Some((pos, &u)) = ready.iter().enumerate().min_by_key(|&(_, &u)| {
-            let (ds, nd) = steps[u].defs();
-            let dl = ds[..nd].iter().filter(|&&d| rem_u[d] > 0).count() as isize
-                - uuses[u].iter().filter(|&&v| rem_u[v] == 1).count() as isize;
-            let (ld, is) = (usize::from(matches!(steps[u], Step::LdN(..) | Step::Ld64(..))), usize::MAX - su[u]);
-            [(dl, ld, is, u), (dl, ld, su[u], u), (dl, is, ld, u), (dl, ld, is, usize::MAX - u)][mode & 3] }) {
-            ready.swap_remove(pos);
+        let (mut nxt, mut zmask) = ([0u32; 8], [0u32]);
+        let (mut kb, mut bi, mut ob, mut oi) = ([0u64], [0u32], [0u64], [0u32]);
+        while !ready.is_empty() {
+            (kb[0], bi[0]) = (u64::MAX, 0);
+            for (ci, chunk) in ready.chunks(8).enumerate() {
+                let keys = core::array::from_fn(|k| {
+                    chunk.get(k).map_or(u64::MAX, |&u| pack_ready_key(steps, &uuses, &rem_u, &su, u, mode))
+                });
+                let base = [(ci * 8) as u32];
+                pick_min_ready_lane8(&keys, &kb, &bi, &base, &mut ob, &mut oi);
+                (kb[0], bi[0]) = (ob[0], oi[0]);
+            }
+            let ridx = (bi[0] as usize).min(ready.len() - 1);
+            let u = ready.swap_remove(ridx);
             order.push(u);
-            let (ds, nd) = steps[u].defs();
-            let kl = uuses[u].iter().filter(|&&v| rem_u[v] == 1).count();
-            peak = peak.max(if steps[u].reuse_dying() { live.saturating_sub(kl) + nd } else { live + nd });
-            live += ds[..nd].iter().filter(|&&d| rem_u[d] > 0).count();
-            for &v in &uuses[u] { if dec0(&mut rem_u[v]) { live = live.saturating_sub(1) } }
-            for &c in &cons[u] { if dec0(&mut rem_d[c]) { ready.push(c) } } }
+            if let (Some(&st_u), Some(uu_u)) = (steps.get(u), uuses.get(u)) {
+                update_b8_live_peak(st_u, uu_u, &rem_u, &mut live, &mut peak);
+                for chunk in uu_u.chunks(8) {
+                    let cnt = core::array::from_fn(|k| {
+                        chunk.get(k).and_then(|&v| rem_u.get(v).copied()).unwrap_or(0)
+                    });
+                    dec_counts_zero_mask8(&cnt, &mut nxt, &mut zmask);
+                    for (k, &v) in chunk.iter().enumerate() {
+                        if let (Some(sl), Some(&nv)) = (rem_u.get_mut(v), nxt.get(k)) { *sl = nv; }
+                    }
+                    live = live.saturating_sub(zmask[0].count_ones() as usize);
+                }
+            }
+            if let Some(cs_u) = cons.get(u) {
+                for chunk in cs_u.chunks(8) {
+                    let cnt = core::array::from_fn(|k| {
+                        chunk.get(k).and_then(|&c| rem_d.get(c).copied()).unwrap_or(0)
+                    });
+                    dec_counts_zero_mask8(&cnt, &mut nxt, &mut zmask);
+                    for (k, &c) in chunk.iter().enumerate() {
+                        if let (Some(sl), Some(&nv)) = (rem_d.get_mut(c), nxt.get(k)) { *sl = nv; }
+                        if ((zmask[0] >> (k & 31)) & 1) != 0 { ready.push(c); }
+                    }
+                }
+            }
+        }
         if peak < best_peak { (best_peak, best_order) = (peak, order) } }
-    best_order.into_iter().map(|i| steps[i]).collect() }
+    best_order.into_iter().filter_map(|i| steps.get(i).copied()).collect() }
 fn b8_cvals(consts: &[(usize, u32)], next_v: usize) -> Vec<Option<u32>> {
     let mut vals = vec![None; next_v];
-    for &(v, c) in consts { put(&mut vals, v, Some(c)) }
+    for &(v, c) in consts.iter() { put(&mut vals, v, Some(c)) }
     vals }
 fn b8_def_map(steps: &[Step], next_v: usize) -> Vec<Option<usize>> {
     let mut defs = vec![None; next_v];
@@ -543,15 +692,16 @@ fn sym_cmp_eval(kind: C, a: Sym, b: Sym, ng: Option<NetGuard>) -> Sym {
         C::Ult if x.1 < y.0 || x.0 >= y.1 => Sym::c(u64::from(x.1 < y.0)),
         C::Ule if x.1 <= y.0 || x.0 > y.1 => Sym::c(u64::from(x.1 <= y.0)),
         _ => Sym::r(0, 1), }}
-fn prove_fp(k: &Kernel, sched: &ScheduleReport, mut fp: B8FastPath, lanes: [NodeId; 2]) -> Option<B8FastPath> {
+fn prove_fp(k: &Kernel, sched: &ScheduleReport, mut fp: B8FastPath, [l0, l1]: [NodeId; 2]) -> Option<B8FastPath> {
     let mut s: Vec<_> = k.nodes.iter().map(|&o| {
         if let Op::Const(c) = o { Sym::c(c as u64) } else { Sym::any() } }).collect();
     let (ng, m32, dz, dk) = (fp.ng, u64::from(u32::MAX), u64::from(fp.dhi_zm), u64::from(u32::MAX & !fp.dhi_zm));
     let ord_c = |x: SE, y: SE| if matches!(x, SE::C(_)) { (y, x) } else { (x, y) };
     let mk = |o: Option<(u64, u64)>| o.map_or_else(Sym::any, |(l, h)| Sym::r(l, h));
+    let sv = |tbl: &[Sym], idx: usize| tbl.get(idx).copied().unwrap_or_else(Sym::any);
     for &id in &sched.order {
         let Some(&op) = k.nodes.get(id) else { continue };
-        s[id] = match op {
+        let next_sym = match op {
             Op::Const(c) => Sym::c(c as u64),
             Op::MemInit | Op::Store { .. } => Sym::c(0),
             Op::Load { buf: b, .. } if ld_buf(k, id).is_some() => {
@@ -560,46 +710,77 @@ fn prove_fp(k: &Kernel, sched: &ScheduleReport, mut fp: B8FastPath, lanes: [Node
                 else if b == fp.desc { Sym(1, (dk << 32) | u64::from(fp.dlo_max), raw) }
                 else if ng.is_some_and(|g| g.net == b) { Sym(0, u64::MAX, raw) }
                 else if ng.is_some_and(|g| g.pref == b) { Sym(0, 32, SE::Pref) } else { Sym::any() } }
-            Op::Add(a, b) => mk(s[a].0.checked_add(s[b].0).zip(s[a].1.checked_add(s[b].1))),
-            Op::Sub(a, b) if ng.is_some() && (s[a].2, s[b].2) == (SE::C(32), SE::Pref) => Sym(0, 32, SE::PS),
-            Op::Sub(a, b) if s[b].1 <= s[a].0 => Sym::r(s[a].0 - s[b].1, s[a].1 - s[b].0),
-            Op::Mul(a, b) => mk(s[a].0.checked_mul(s[b].0).zip(s[a].1.checked_mul(s[b].1))),
+            Op::Add(a, b) => {
+                let (sa, sb) = (sv(&s, a), sv(&s, b));
+                mk(sa.0.checked_add(sb.0).zip(sa.1.checked_add(sb.1)))
+            }
+            Op::Sub(a, b) => {
+                let (sa, sb) = (sv(&s, a), sv(&s, b));
+                if ng.is_some() && (sa.2, sb.2) == (SE::C(32), SE::Pref) { Sym(0, 32, SE::PS) }
+                else if sb.1 <= sa.0 { Sym::r(sa.0 - sb.1, sa.1 - sb.0) }
+                else { Sym::any() }
+            }
+            Op::Mul(a, b) => {
+                let (sa, sb) = (sv(&s, a), sv(&s, b));
+                mk(sa.0.checked_mul(sb.0).zip(sa.1.checked_mul(sb.1)))
+            }
             Op::Ushr(a, sh) | Op::Shr(a, sh) => {
-                let sa = s[a];
+                let sa = sv(&s, a);
                 if matches!(op, Op::Shr(..)) && sa.1 > i64::MAX as u64 { Sym::any() }
                 else if sh >= 64 { Sym::c(0) }
                 else if sh == 32 && sa.2 == SE::B(fp.desc, u64::MAX, 0) { Sym(0, dk, SE::DH) }
                 else if sh == 32 && ng.is_some_and(|g| sa.2 == SE::B(g.net, u64::MAX, 0)) { Sym(0, m32, SE::NC) }
-                else { Sym::r(sa.0 >> sh, sa.1 >> sh) } }
-            Op::Shl(a, sh) if matches!(s[a].2, SE::C(_)) => Sym::c(if sh < 64 { s[a].0 << sh } else { 0 }),
-            Op::ShlVar(a, b) if (s[a].2, s[b].2) == (SE::C(m32), SE::PS) => Sym(0, m32, SE::PM),
-            Op::BitAnd(a, b) => match ord_c(s[a].2, s[b].2) {
-                (SE::C(x), SE::C(y)) => Sym::c(x & y),
-                (SE::NX, SE::PM) | (SE::PM, SE::NX) => Sym::c(0),
-                (SE::PM, SE::C(c)) if c == m32 => Sym(0, m32, SE::PM),
-                (SE::DH, SE::C(m)) if (m & !dz) == 0 => Sym::c(0),
-                (SE::B(b, am, om), SE::C(m)) => {
-                    let lo32 = am == u64::MAX && om == 0 && m == m32;
-                    if b == fp.desc && lo32 { Sym(1, u64::from(fp.dlo_max), SE::B(b, m, 0)) }
-                    else if ng.is_some_and(|g| g.net == b) && lo32 { Sym(0, m32, SE::NS) }
-                    else if b == fp.desc && om == 0 && ((am & m) & !(dz << 32)) == 0 { Sym::c(0) }
-                    else { Sym(0, m, SE::B(b, am & m, om & m)) } }
-                _ => Sym::r(0, s[a].1.min(s[b].1)), },
-            Op::BitOr(a, b) => match ord_c(s[a].2, s[b].2) {
-                (SE::C(x), SE::C(y)) => Sym::c(x | y),
-                (SE::B(b, am, om), SE::C(c)) => Sym(c, u64::MAX, SE::B(b, am & !c, om | c)),
-                (SE::B(b1, a1, o1), SE::B(b2, a2, o2)) if b1 == b2 =>
-                    Sym(o1 | o2, u64::MAX, SE::B(b1, (a1 | a2) & !(o1 | o2), o1 | o2)),
-                _ => Sym::any(), },
-            Op::BitXor(a, b) if matches!((s[a].2, s[b].2), (SE::C(_), SE::C(_))) => Sym::c(s[a].0 ^ s[b].0),
-            Op::BitXor(a, b) if matches!((s[a].2, s[b].2), (SE::NS, SE::NC) | (SE::NC, SE::NS)) => Sym(0, m32, SE::NX),
-            Op::Cmp(kind, a, b) => sym_cmp_eval(kind, s[a], s[b], ng),
-            Op::Select { cond, t_val: t, .. } if s[cond].0 > 0 => s[t],
-            Op::Select { cond, f_val: f, .. } if s[cond].1 == 0 => s[f],
-            Op::Select { t_val: t, f_val: f, .. } =>
-                Sym(s[t].0.min(s[f].0), s[t].1.max(s[f].1), if s[t].2 == s[f].2 { s[t].2 } else { SE::Any }),
-            _ => Sym::any(), };}
-    let (SE::B(b0, a0, o0), SE::B(b1, a1, o1)) = (s.get(lanes[0])?.2, s.get(lanes[1])?.2) else { return None };
+                else { Sym::r(sa.0 >> (sh & 63), sa.1 >> (sh & 63)) } }
+            Op::Shl(a, sh) => {
+                let sa = sv(&s, a);
+                if matches!(sa.2, SE::C(_)) { Sym::c(if sh < 64 { sa.0 << (sh & 63) } else { 0 }) }
+                else { Sym::any() }
+            }
+            Op::ShlVar(a, b) if (sv(&s, a).2, sv(&s, b).2) == (SE::C(m32), SE::PS) => Sym(0, m32, SE::PM),
+            Op::BitAnd(a, b) => {
+                let (sa, sb) = (sv(&s, a), sv(&s, b));
+                match ord_c(sa.2, sb.2) {
+                    (SE::C(x), SE::C(y)) => Sym::c(x & y),
+                    (SE::NX, SE::PM) | (SE::PM, SE::NX) => Sym::c(0),
+                    (SE::PM, SE::C(c)) if c == m32 => Sym(0, m32, SE::PM),
+                    (SE::DH, SE::C(m)) if (m & !dz) == 0 => Sym::c(0),
+                    (SE::B(b, am, om), SE::C(m)) => {
+                        let lo32 = am == u64::MAX && om == 0 && m == m32;
+                        if b == fp.desc && lo32 { Sym(1, u64::from(fp.dlo_max), SE::B(b, m, 0)) }
+                        else if ng.is_some_and(|g| g.net == b) && lo32 { Sym(0, m32, SE::NS) }
+                        else if b == fp.desc && om == 0 && ((am & m) & !(dz << 32)) == 0 { Sym::c(0) }
+                        else { Sym(0, m, SE::B(b, am & m, om & m)) } }
+                    _ => Sym::r(0, sa.1.min(sb.1)),
+                }
+            }
+            Op::BitOr(a, b) => {
+                let (sa, sb) = (sv(&s, a), sv(&s, b));
+                match ord_c(sa.2, sb.2) {
+                    (SE::C(x), SE::C(y)) => Sym::c(x | y),
+                    (SE::B(b, am, om), SE::C(c)) => Sym(c, u64::MAX, SE::B(b, am & !c, om | c)),
+                    (SE::B(b1, a1, o1), SE::B(b2, a2, o2)) if b1 == b2 =>
+                        Sym(o1 | o2, u64::MAX, SE::B(b1, (a1 | a2) & !(o1 | o2), o1 | o2)),
+                    _ => Sym::any(),
+                }
+            }
+            Op::BitXor(a, b) => {
+                let (sa, sb) = (sv(&s, a), sv(&s, b));
+                if matches!((sa.2, sb.2), (SE::C(_), SE::C(_))) { Sym::c(sa.0 ^ sb.0) }
+                else if matches!((sa.2, sb.2), (SE::NS, SE::NC) | (SE::NC, SE::NS)) { Sym(0, m32, SE::NX) }
+                else { Sym::any() }
+            }
+            Op::Cmp(kind, a, b) => sym_cmp_eval(kind, sv(&s, a), sv(&s, b), ng),
+            Op::Select { cond, t_val: t, f_val: f } => {
+                let (sc, st, sf) = (sv(&s, cond), sv(&s, t), sv(&s, f));
+                if sc.0 > 0 { st }
+                else if sc.1 == 0 { sf }
+                else { Sym(st.0.min(sf.0), st.1.max(sf.1), if st.2 == sf.2 { st.2 } else { SE::Any }) }
+            }
+            _ => Sym::any(),
+        };
+        if let Some(slot) = s.get_mut(id) { *slot = next_sym; }
+    }
+    let (SE::B(b0, a0, o0), SE::B(b1, a1, o1)) = (s.get(l0)?.2, s.get(l1)?.2) else { return None };
     if b0 != fp.addr || b1 != fp.desc { return None; }
     fp.ao = [(a0, o0), (a1, o1)];
     Some(fp) }
@@ -718,12 +899,14 @@ pub(crate) fn emit_x86_batch8_body(e: &mut X86Emit, k: &Kernel, ra: &RegAlloc, p
             for (r, o) in [(14u8, off), (15, off + 32)] { e.vex_mem_op(VEX_LD, r, br, o) }
             for (d, imm) in [(dl, 0x88u8), (dh, 0xDD)] { e.vex_vshufps(d, 14, 15, imm) } }
         Step::Bin(op, dst, a, b) => {
-            let (d, x, y, (m, o)) = (b8d(p, dst)?, b8r(e, p, a, 14)?, b8r(e, p, b, 15)?, BIN_VEX[(op as usize) & 15]);
+            let (m, o) = BIN_VEX.get((op as usize) & 15).copied().unwrap_or((1, 0xEF));
+            let (d, x, y) = (b8d(p, dst)?, b8r(e, p, a, 14)?, b8r(e, p, b, 15)?);
             e.vex_ymm_op(m, o, d, x, y);}
         Step::Sh(op, dst, src, s) => {
             let (d, rs) = (b8d(p, dst)?, b8r(e, p, src, 14)?);
+            let sub = SHIFT_SUB.get((op as usize) & 3).copied().unwrap_or(2);
             if s == 0 && d != rs { e.vex_ymm_op(1, 0xEB, d, rs, rs); }
-            else if s > 0 { e.vex_shift_imm(0x72, SHIFT_SUB[(op as usize) & 3], d, rs, s);}}
+            else if s > 0 { e.vex_shift_imm(0x72, sub, d, rs, s);}}
         Step::Bld(dst, fv, tv, mk) => {
             let (d, rf, rt, rm) = (b8d(p, dst)?, b8r(e, p, fv, 13)?, b8r(e, p, tv, 14)?, b8r(e, p, mk, 15)?);
             e.vex_ymm_imm(3, 0x4C, d, rf, rt, rm << 4);}
@@ -759,9 +942,9 @@ pub(crate) fn emit_x86_batch8_body(e: &mut X86Emit, k: &Kernel, ra: &RegAlloc, p
                 e.vex_vpermq(14, rl, 0xD8);
                 e.vex_mem_op(VEX_ST, 14, br, off);
             } else { return Err(b8_err("narrow store1")) }}
-        Step::St2(v, buf) => {
-            let ((br, off), r) = (binfo(buf)?, [b8d(p, v[0])?, b8d(p, v[1])?, b8d(p, v[2])?, b8d(p, v[3])?]);
+        Step::St2([v0, v1, v2, v3], buf) => {
+            let ((br, off), [r0, r1, r2, r3]) = (binfo(buf)?, [b8d(p, v0)?, b8d(p, v1)?, b8d(p, v2)?, b8d(p, v3)?]);
             for (u, d) in [(0x62u8, off), (0x6A, off + 64)] {
-                ymms(e, &[(1, u, 13, r[0], r[1]), (1, u, 14, r[2], r[3])]);
+                ymms(e, &[(1, u, 13, r0, r1), (1, u, 14, r2, r3)]);
                 st64_iv(e, br, d, [13, 14, 15, 13, 14]);}}}}
     Ok(()) }

@@ -25,37 +25,85 @@ macro_rules! define_ops { ($f:ident, $(
 };}
 pub mod avx512;
 pub(crate) mod batch8;
+pub mod catalyze;
 pub mod codegen;
+pub mod covenant_calib;
 pub mod cpu_spec;
 pub mod egraph;
 pub mod elf64;
+pub mod fractal_1d;
 pub mod ir;
 pub mod isa;
+pub mod lz_codegen;
+pub mod mir_mono;
 pub mod ntf1;
+pub mod poll_mealy;
 pub mod rust_fe;
+pub mod spec_gen;
 pub mod tensor;
 pub mod wasm32;
+pub mod x86_common;
 pub use crate::{
     avx512::{compile_tensor_to_elf, compile_uopc_sgemm_elf, x86_evex4, CompiledTensorObject},
+    catalyze::{
+        build_crate_report, catalyze_crate, catalyze_crate_with_certs, catalyze_crate_with_domains,
+        catalyze_path, catalyze_path_with_certs, catalyze_rust_source,
+        catalyze_rust_source_with_certs, catalyze_rust_source_with_domains, format_catalyze_json,
+        format_catalyze_markdown, max_spill_free_k_unroll, parse_catalyze_json,
+        parse_catalyze_markdown, parse_check_certs_auto, parse_check_certs_json,
+        parse_check_certs_md, permille_ratio, BlockerEntry, BlockerErrorKind,
+        CatalyzeCrateReport, CatalyzeKernelRow, CatalyzeSourceReport, CatalyzeSummary,
+        CheckProofCert, CompiledKernelEntry, KernelBlocker, RegPressure, CATALYZE_SCHEMA_V1,
+    },
     codegen::{emit_rust, schedule_and_verify, RegBudget, ScheduleReport},
-    cpu_spec::{default_cpu_specs, detect_host_profile, find_cpu_profile, load_cpu_specs_from_path,
-        overlay_sysfs_cache, parse_cpu_specs, parse_proc_cpuinfo, parse_sysfs_cache_size_kib,
-        resolve_cpu_profile, select_profile_for_host, CpuProfile, HostCpuInfo, ModelRange, SimdTier,
-        DEFAULT_AMD_ZEN_EPYC_SPEC},
+    covenant_calib::{
+        attach_live_calibration, calibrate_lz_host_live, calibrate_lz_profile, compute_drift_permille,
+        drift_permille_u64, emit_calib_contract, est_l1_cycles_per_kb_q8, est_l2_penalty_q8,
+        est_spill_penalty_q8, evaluate_calibration_switch, exec_bench_elf_live, parse_calib_contract,
+        LiveHostCalib, LiveKernelProbe, LzCalibRecord, SwitchState, DEFAULT_MAX_DRIFT_PERMILLE,
+        MAX_MANUAL_WAVES,
+    },
+    cpu_spec::{all_supported_cpu_specs, default_cpu_specs, detect_host_profile, find_cpu_profile,
+        load_cpu_specs_from_path, overlay_sysfs_cache, parse_cpu_specs, parse_proc_cpuinfo,
+        parse_sysfs_cache_size_kib, resolve_cpu_profile, select_profile_for_host, CpuProfile, HostCpuInfo,
+        ModelRange, SimdTier, DEFAULT_AMD_ZEN_EPYC_SPEC},
     egraph::optimize_kernel,
     elf64::{elf64_exec_data_vaddr, emit_elf64_executable, emit_elf64_object, verify_elf64_executable,
         verify_elf64_object, ElfExecSummary, ElfReloc, ElfSummary, ElfSymbol, TargetIsa, ELF_EXEC_BASE,
         ELF_EXEC_TEXT_OFF, ELF_EXEC_TEXT_VADDR, EM_AARCH64, EM_X86_64, ET_EXEC, ET_REL},
+    fractal_1d::{
+        ballot_monoid_combine, classify_dual_ballot, compact1by1_u32, compact1by2_u64,
+        delinearize_z2d_into, emit_fractal_1d_for_profile, emit_fractal_1d_module,
+        fold_ballot_tree, fold_prefix_tree, fractal_ballot_spec, fractal_cache_slots,
+        fractal_prefix_spec, linearize_z2d_into, morton_decode_2d, morton_decode_3d,
+        morton_encode_2d, morton_encode_3d, pack_base4_u8, part1by1_u16, part1by2_u16,
+        pow2_join_u32, pow2_split_u32, prefix_monoid_combine, slice_base16_u64, slice_base4_u32,
+        split_nibble_u8, subband4_fwd_i32, subband4_inv_i32, subband4_prunable, Fractal1dArtifact,
+        Fractal1dMeta,
+    },
     ir::{barrett_params, fuse_kernels, BufAccess, BufDecl, CmpKind, CompileError, Domain, ElemTy, IrOp, Kernel,
-        KernelCost, NodeId, Op, OutputWrite, AVX512_F32_LANES, LANES},
+        KernelCost, NodeId, Op, OutputWrite, AVX2_U8_LANES, AVX512_F32_LANES, AVX512_U8_LANES, LANES},
     isa::{allocate_registers, bench_tile_blocks, build_bench_inputs, compile_bench_elf_exec,
         compile_bench_elf_exec_for_profile, compile_bench_elf_exec_with_pf, compile_kernel_direct,
         compile_kernel_direct_for_profile, compile_rust_to_elf, compile_rust_to_elf_exec,
         compile_standalone_elf_exec, compile_standalone_elf_exec_with_pf, emit_kernel_elf,
         emit_kernel_elf_with_pf, eval_primary_output_checksum, fnv1a64, BenchExec, CompiledObject, RegAlloc,
         StandaloneExec, X86VectorMode},
+    lz_codegen::{
+        emit_lz_bundle_for_profile, kib_to_bytes, lz_ballot_spec, lz_lce_spec, parse_lz_bundle_header,
+        verify_lz_bundle_roundtrip, LzBundleArtifact, LzBundleMeta,
+    },
+    mir_mono::{
+        monomorphize_fn_tokens, project_discriminants8, project_param_types, MonoFnPlan, MonoParam,
+        MonoParamKind,
+    },
     ntf1::{emit_ntf1, export_kernel_ntf1, parse_ntf1, verify_ntf1_airlock, Ntf1Error, Ntf1Spec, Ntf1Stmt},
+    poll_mealy::{
+        count_poll_segments, pack_mealy_lanes8, step_mealy_lanes8, PollMealyFrame, PollStep,
+        MAX_MEALY_REGS,
+    },
     rust_fe::{compile_rust_source, parse_rust_kernel, parse_rust_pipeline},
+    spec_gen::*,
     tensor::{eval_gemm_epi_ref, eval_gemm_ref, export_tensor_ntf1, fast_exp_f32_ref, gelu_fwd_f32_ref,
         parse_rust_tensor_kernel, parse_rust_tensor_kernels, plan_gemm_tiles, plan_gemm_tiles_for_profile,
         EpilogueKind, GemmMat, TensorKernel, TilePlan, UOPC_EPI_ADD, UOPC_EPI_FMA, UOPC_EPI_GELU,
