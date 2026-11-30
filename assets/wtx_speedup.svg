@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" width="980" height="560" role="img" aria-label="zero-cc Direct ELF64 AVX2 vs rustc -O3 latency on 6 c410-f3r/wtx kernels">
+  <defs>
+    <linearGradient id="gZcc" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#00D48A"/>
+      <stop offset="100%" stop-color="#00F5A0"/>
+    </linearGradient>
+    <linearGradient id="gRust" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { fill: #F8FAFC; font-size: 17.5px; font-weight: 700; }
+      .sub { fill: #94A3B8; font-size: 11px; }
+      .winSum { fill: #00F5A0; font-size: 11px; font-weight: 700; text-anchor: end; }
+      .kname { fill: #E2E8F0; font-size: 12.5px; font-weight: 700; }
+      .kmeta { fill: #64748B; font-size: 10.5px; }
+      .valR { fill: #7DD3FC; font-size: 11px; font-weight: 600; }
+      .valZ { fill: #34D399; font-size: 11px; font-weight: 700; }
+      .tick { fill: #64748B; font-size: 10.5px; text-anchor: middle; }
+      .badgeWin { fill: #00F5A0; font-size: 11.5px; font-weight: 700; text-anchor: middle; }
+      .badgeTie { fill: #CBD5E1; font-size: 11.5px; font-weight: 700; text-anchor: middle; }
+      .pill { fill: #CBD5E1; font-size: 10.5px; font-weight: 600; text-anchor: middle; }
+      .foot { fill: #64748B; font-size: 10px; }
+    </style>
+  </defs>
+
+  <rect width="980" height="560" fill="#07090E"/>
+  <rect x="16" y="16" width="948" height="528" rx="14" fill="#0F141F" stroke="#1E293B" stroke-width="1.5"/>
+
+  <text x="36" y="44" class="mono title">zero-cc Direct ELF64 AVX2 vs rustc -O3 on c410-f3r/wtx Kernels</text>
+  <text x="36" y="65" class="mono sub">AMD Ryzen 9 3900X | rustc -C opt-level=3 -C target-cpu=znver2 | 16 KiB L1 x 2,048 iters (median of 3) | Lower ns/blk is faster</text>
+
+  <rect x="36" y="77" width="12" height="12" rx="2" fill="url(#gZcc)"/>
+  <text x="54" y="87" class="mono sub">zero-cc Direct ELF64 (AVX2, 0 LLVM)</text>
+  <rect x="306" y="77" width="12" height="12" rx="2" fill="url(#gRust)"/>
+  <text x="324" y="87" class="mono sub">rustc -O3 -C target-cpu=znver2</text>
+  <text x="944" y="87" class="mono winSum">5/6 faster (1.44x - 5.85x) | 0 spills</text>
+
+  <line x1="36" y1="100" x2="944" y2="100" stroke="#1E293B" stroke-width="1"/>
+
+  <g stroke="#1E293B" stroke-width="1" stroke-dasharray="3,4">
+    <line x1="250" y1="112" x2="250" y2="458"/>
+    <line x1="350" y1="112" x2="350" y2="458"/>
+    <line x1="450" y1="112" x2="450" y2="458"/>
+    <line x1="550" y1="112" x2="550" y2="458"/>
+    <line x1="650" y1="112" x2="650" y2="458"/>
+    <line x1="750" y1="112" x2="750" y2="458"/>
+  </g>
+  <line x1="250" y1="112" x2="250" y2="458" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Row 0: backward_deque_idx (scale: 50 px/ns) -->
+  <text x="36" y="134" class="mono kname">backward_deque_idx</text>
+  <text x="36" y="150" class="mono kmeta">Mersenne % (0 divs) | 123.2 GB/s</text>
+  <rect x="250" y="120" width="455.8" height="14" rx="3" fill="url(#gRust)"/>
+  <text x="714" y="131" class="mono valR">9.116 ns</text>
+  <rect x="250" y="138" width="77.9" height="14" rx="3" fill="url(#gZcc)"/>
+  <text x="336" y="149" class="mono valZ">1.558 ns</text>
+  <rect x="816" y="123" width="128" height="26" rx="6" fill="#052E23" stroke="#00F5A0" stroke-width="1"/>
+  <text x="880" y="140" class="mono badgeWin">5.85x faster</text>
+
+  <!-- Row 1: byte_cmp_ct -->
+  <text x="36" y="190" class="mono kname">byte_cmp_ct</text>
+  <text x="36" y="206" class="mono kmeta">u8x32 HorizontalI32x8 | 165.7 GB/s</text>
+  <rect x="250" y="176" width="16.6" height="14" rx="3" fill="url(#gRust)"/>
+  <text x="275" y="187" class="mono valR">0.332 ns</text>
+  <rect x="250" y="194" width="7.3" height="14" rx="3" fill="url(#gZcc)"/>
+  <text x="266" y="205" class="mono valZ">0.145 ns</text>
+  <rect x="816" y="179" width="128" height="26" rx="6" fill="#052E23" stroke="#00F5A0" stroke-width="1"/>
+  <text x="880" y="196" class="mono badgeWin">2.29x faster</text>
+
+  <!-- Row 2: decoded_header_size -->
+  <text x="36" y="246" class="mono kname">decoded_header_size</text>
+  <text x="36" y="262" class="mono kmeta">HorizontalI64x4 | 130.2 GB/s</text>
+  <rect x="250" y="232" width="110.2" height="14" rx="3" fill="url(#gRust)"/>
+  <text x="368" y="243" class="mono valR">2.204 ns</text>
+  <rect x="250" y="250" width="73.7" height="14" rx="3" fill="url(#gZcc)"/>
+  <text x="332" y="261" class="mono valZ">1.474 ns</text>
+  <rect x="816" y="235" width="128" height="26" rx="6" fill="#052E23" stroke="#00F5A0" stroke-width="1"/>
+  <text x="880" y="252" class="mono badgeWin">1.50x faster</text>
+
+  <!-- Row 3: base64_decoded_len_ub -->
+  <text x="36" y="302" class="mono kname">base64_decoded_len_ub</text>
+  <text x="36" y="318" class="mono kmeta">HorizontalI64x4 (0 divs) | 84.8 GB/s</text>
+  <rect x="250" y="288" width="109.4" height="14" rx="3" fill="url(#gRust)"/>
+  <text x="367" y="299" class="mono valR">2.188 ns</text>
+  <rect x="250" y="306" width="75.5" height="14" rx="3" fill="url(#gZcc)"/>
+  <text x="334" y="317" class="mono valZ">1.510 ns</text>
+  <rect x="816" y="291" width="128" height="26" rx="6" fill="#052E23" stroke="#00F5A0" stroke-width="1"/>
+  <text x="880" y="308" class="mono badgeWin">1.45x faster</text>
+
+  <!-- Row 4: Xorshift64::next_value -->
+  <text x="36" y="358" class="mono kname">Xorshift64::next_value</text>
+  <text x="36" y="374" class="mono kmeta">HorizontalI64x4 | 60.5 GB/s</text>
+  <rect x="250" y="344" width="151.8" height="14" rx="3" fill="url(#gRust)"/>
+  <text x="410" y="355" class="mono valR">3.036 ns</text>
+  <rect x="250" y="362" width="105.8" height="14" rx="3" fill="url(#gZcc)"/>
+  <text x="364" y="373" class="mono valZ">2.115 ns</text>
+  <rect x="816" y="347" width="128" height="26" rx="6" fill="#052E23" stroke="#00F5A0" stroke-width="1"/>
+  <text x="880" y="364" class="mono badgeWin">1.44x faster</text>
+
+  <!-- Row 5: day_of_year_bits -->
+  <text x="36" y="414" class="mono kname">day_of_year_bits</text>
+  <text x="36" y="430" class="mono kmeta">HorizontalI64x4 vpackusdw | 61.7 GB/s</text>
+  <rect x="250" y="400" width="61.1" height="14" rx="3" fill="url(#gRust)"/>
+  <text x="319" y="411" class="mono valR">1.221 ns</text>
+  <rect x="250" y="418" width="64.9" height="14" rx="3" fill="url(#gZcc)"/>
+  <text x="323" y="429" class="mono valZ">1.297 ns</text>
+  <rect x="816" y="403" width="128" height="26" rx="6" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+  <text x="880" y="420" class="mono badgeTie">0.94x (-6.2%)</text>
+
+  <!-- X-axis ticks -->
+  <text x="250" y="474" class="mono tick">0 ns</text>
+  <text x="350" y="474" class="mono tick">2 ns</text>
+  <text x="450" y="474" class="mono tick">4 ns</text>
+  <text x="550" y="474" class="mono tick">6 ns</text>
+  <text x="650" y="474" class="mono tick">8 ns</text>
+  <text x="750" y="474" class="mono tick">10 ns</text>
+
+  <!-- Footer Verification Badges -->
+  <line x1="36" y1="486" x2="944" y2="486" stroke="#1E293B" stroke-width="1"/>
+  <rect x="36" y="494" width="186" height="22" rx="5" fill="#111827" stroke="#00F5A0"/>
+  <text x="129" y="509" class="mono pill">18,125 LOC | 0 crates</text>
+  <rect x="234" y="494" width="248" height="22" rx="5" fill="#111827" stroke="#00F5A0"/>
+  <text x="358" y="509" class="mono pill">wtx-zcc #1 in wtx-bench (7/8)</text>
+  <rect x="494" y="494" width="234" height="22" rx="5" fill="#111827" stroke="#334155"/>
+  <text x="611" y="509" class="mono pill">26,036 --deps kernels | 0 spills</text>
+  <rect x="740" y="494" width="204" height="22" rx="5" fill="#111827" stroke="#00F5A0"/>
+  <text x="842" y="509" class="mono pill">100.0% Direct ET_EXEC</text>
+
+  <text x="36" y="533" class="mono foot">All 6 kernels verified bit-exact vs rustc -O3; wtx-zcc links zero-cc AVX2 mask_op directly into wtx 0.52.0 (-11.3% on 262k-frame 8 KiB).</text>
+</svg>

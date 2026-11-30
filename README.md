@@ -1,146 +1,139 @@
 # zero-cc
 
-Zero-dependency, zero-spill Rust specialized kernel compiler & sovereign **100.0% Direct `ELF64`** (`ET_EXEC` + `ET_REL`, `x86_64` AVX2 + `AArch64`) and **Direct `WASM32` (+`SIMD128`)** machine-code backend in **4,979 LOC** across `11` files in `src/` (`0` external crates, `0` LLVM, `28` `zero-check`-proven functions, `26/26` release tests including `100,032+` adversarial UB/ABI/`PROT_NONE`/WASM32 fuzz vectors).
+A zero-dependency, deterministic Rust kernel compiler and direct machine-code backend emitting standalone `ELF64` (`ET_EXEC` and `ET_REL` for `x86_64` AVX2, `x86_64` AVX-512 EVEX, and `AArch64`), standalone `WASM32` (+`SIMD128`), and branchless safe Rust (`--emit-opt-rust`) from unmodified Rust source trees (`18,125` LOC across `22` files in `src/`, `0` external crates, `#![forbid(unsafe_code)]`, `100/100` release tests across `23` test binaries).
+
+![zero-cc vs rustc -O3 on c410-f3r/wtx](assets/wtx_speedup.svg)
 
 ![zero-cc vs rustc -O3 on zero-rans](assets/zero_rans_speedup.svg)
 
-## Architecture
+## Design Principles
 
-`zero-cc` (`zero_cc`) extracts pure numeric kernels directly from unmodified `.rs` files or crate trees, solves typed buffer ownership/noalias, narrow element widths (`i64`/`i32`/`i16`/`u64`/`u32`/`u16`/`u8`) and variable lane widths (`1..=8`), exact value-range + CRT/quadratic modular congruence domains, and cycle-free DAG algebraic super-optimization (including signed Barrett division `((x * m) >> s) - (x >> 63)` and hardware `popcnt`/`tzcnt`), then lowers directly to:
-1. **Standalone `100.0%` Direct Linux `ELF64` `ET_EXEC` binaries** (zero `rustc`, zero `cc`, zero `ld`, zero LLVM, strict W^X page-congruent `RX`/`RW` `PT_LOAD` + non-executable `PT_GNU_STACK`, self-verified by `verify_elf64_executable`);
-2. **Relocatable `ELF64` `ET_REL` `.o` object files** with typed `extern "C"` Rust FFI shims (`0` LLVM `undef`/`poison` drift, `0` stack spills);
-3. **Standalone `0`-import WebAssembly 2.0 (`WASM32` + `SIMD128`) `.wasm` modules** (zero `rustc`, zero `wasm-ld`, zero LLVM, horizontal `i32x4` + vertical 2-block `i64x2` SIMD128 + scalar `i64` fallback, self-verified by `verify_wasm_module`); or
-4. **Branchless safe Rust** (`&[T; N]` / `&mut [T; N]`).
+- **Mathematical Soundness:** Every pass preserves exact integer and IEEE-754 semantics through typed Static Single Assignment (SSA) Intermediate Representation (IR), interval plus modular-congruence abstract domains (Extended-GCD Chinese Remainder Theorem), and equality-saturation rewrite rules.
+- **Deterministic Execution:** Zero external crate dependencies, zero LLVM or linker invocations, deterministic hash-consed `BTreeMap` E-Graphs, and byte-identical reproducible binaries and Markdown reports across runs.
+- **Mechanical Sympathy:** Explicit Sethi-Ullman minimum-live-register scheduling, linear-scan physical register allocation proving `spills == 0` (`max_gprs <= 14`, `max_vecs <= 16` on AVX2; `max_vecs <= 32` on AVX-512), 16-byte-aligned counted loops, `prefetcht0` streaming, and zero-copy byte-slice lexing.
 
-Module breakdown (`4,979` total LOC across `11` files, compacted `-51.2%` from `10,203` LOC, `0` external crates):
+## Compiler Pipeline & Module Architecture
 
-- `src/isa.rs` (960 LOC): Unified horizontal vector planner (`HVecPlan`/`HStep`) plus all 4 x86_64 SIMD planners (`vec4`, `W32`, `Batch4`, `Batch8`), physical GPR and `ymm0..ymm15` linear-scan register allocation proving `spills == 0`, descriptor-driven System V AMD64 `x86_64` scalar + 256-bit AVX2 and AAPCS64 `AArch64` encoders (exact `CBNZ` div/rem-by-zero trap word encoding), 16-byte-aligned counted `<name>_batch` loops with `blocks % k` scalar tails, and two-pass fixed-width `_start` synthesis invoking Linux `sys_write`/`sys_exit`.
-- `src/batch8.rs` (741 LOC): Interval-driven `u32x8` narrowing and split-width `(lo32, hi32)` AVX2 8-wide batch backend with `YMM0..YMM15` last-use liveness recycling, parameterized binary/shift VEX tables, Mula-Kurz-Lemire `vpshufb` nibble-LUT vector popcount and `tzcnt`, `vpmulld` 32-bit multiplies, small-shift split-64 Barrett lowering, and symbolic `vptest` fast-path superblocks.
-- `src/rust_fe.rs` (740 LOC): Zero-dependency multi-file Rust crate & kernel frontend (`parse_rust_kernel`, `parse_rust_file_kernels`, `parse_rust_pipeline`, `extract_crate_kernels`, `extract_and_compile_crate`, `parse_domain_spec`, `kernel_reg_budget`) built on a single precedence-table Pratt parser with static method/cast dispatch tables, file-scoped `const` bindings, compound assignments (`+=`..`>>=`), narrow-width wrapping/shift masking (`mask_to_ty`, `mask_shift_for_ty`), bounded helper inlining (`<= 6` depth), constant `for` loop unrolling (`<= 16` trips), `/// @domain` / `#[zero_domain(...)]` / `--domain` overrides, explicit `depth <= 128` recursion guard, and branchless `if`/`else` -> `Op::Select` lowering.
-- `src/wasm32.rs` (677 LOC): Standalone `0`-import (or optional `--wasm-import-memory`) WebAssembly 2.0 + `SIMD128` binary emitter (`compile_kernel_wasm`, `compile_rust_to_wasm`, `compile_kernels_wasm`, `compile_kernels_wasm_with_memory`) and table-driven airlock validator (`verify_wasm_module`). Emits strictly ascending sections (`Type < Function < Memory < Export < Code`), horizontal 8-lane `i32x4` SIMD128, vertical 2-block `i64x2` SIMD128 with odd-block scalar tail, and scalar `i64` fallback with exact div/rem (`i64::MIN % -1`) and `LoadLut` bounds traps.
-- `src/ir.rs` (568 LOC): Typed ownership (`BufAccess::{ReadOnly, MutNoAlias, LookupTable(usize)}`), `ElemTy::{I64, I32, I16, U64, U32, U16, U8}` metadata table, variable `lanes`, exact interval + modular congruence lattice `Domain { lo, hi, modulus, rem }` with `i128` `const fn` `gcd_u128`/`ext_gcd_i128` CRT/LCM `try_meet`/`meet`, quadratic residue lifting, `const fn` `u128`-checked `barrett_params`, `Op::Popcnt`/`Op::Tzcnt`, kernel fusion (`fuse_kernels`), DAG validation, cost model, and bit-exact interpreter `eval()`.
-- `src/codegen.rs` (350 LOC): Generalized arity-3 Sethi-Ullman minimum-live-register DAG scheduler with memory-chain anti-dependency ordering, early output emission, pending-read hazard tracking, and fail-closed zero-spill register cliff guard (`RegBudget { max_gprs: 14, max_vecs: 16 }`), plus warning-free (`-D warnings`) Rust emitter.
-- `src/egraph.rs` (306 LOC): Deterministic Union-Find + `BTreeMap` hash-consed E-Graph with domain intersection, upward domain refinement, `noalias` store-forwarding and load-hoisting, dead bounds-check and dead saturation-clamp elimination, domain-proven dead-branch `Select` and boolean identity folding, distributive/butterfly factoring, shift-add/sub strength reduction, modular congruence zeroing, domain-exact Barrett reduction, and cycle-free DAG-cost extraction.
-- `src/elf64.rs` (239 LOC): Standalone `ET_EXEC` (`emit_elf64_executable` + `verify_elf64_executable`) and relocatable `ET_REL` (`emit_elf64_object` + `verify_elf64_object`) ELF64 serializer with strict W^X airlock and zero relocations.
-- `src/bin/zero-cc.rs` (203 LOC): Sovereign CLI (`zero-cc <file_or_dir> [--kernel <name[,name...]>] [--domain <spec>] [--emit-elf <out.o>] [--emit-exec <out_bin>] [--emit-wasm <out.wasm|dir>] [--wasm-import-memory] [--target x86_64|aarch64|wasm32] [--bench]`).
-- `src/avx512.rs`: Direct `x86_64` AVX-512 EVEX (`zmm0..zmm31`, opmask `k1`, `{1to16}` embedded broadcast, compressed `disp8*N`) machine-code backend for 8/16-lane `f32` DAG kernels and Zen 4 SGEMM (`8x48`/`8x32`/`8x16`/`k1`-masked/K-vectorized tails, MAB-aware streaming, BLIS-style 48 KiB stack-packed `B`, all 4 register-fused epilogues + stack-staged `C == B` aliasing safety, zero `malloc`, zero relocations, zero spills).
-- `src/tensor.rs`: Structured tensor contraction / GEMM IR (`TensorKernel`, `TilePlan`), Rust contraction parser (`parse_rust_tensor_kernel`), zero-spill Zen 4 tile planner (`peak_gprs <= 14`, `peak_vecs <= 32`, `spills == 0`), exact FP32 reference evaluator, and `NTF1` contract exporter.
-- `src/ntf1.rs` & `specs/zero_cc.ntf1`: Zero-SVO `NTF1` (Native Token-Morphism Format v1) parser, canonical emitter, and airlock fixed-point verifier.
-- `src/lib.rs` (60 LOC): `#![forbid(unsafe_code)]` compile-time declarative macros (`define_errors!`, `define_ops!`) and unified public pipeline re-exports.
+`zero-cc` lexes and parses unmodified `.rs` files or full Cargo dependency DAGs (`--deps`), constructs typed SSA DAGs with explicit buffer aliasing contracts (`ReadOnly`, `MutNoAlias`, `LookupTable`), refines value ranges over the interval-and-congruence lattice, applies semantics-preserving algebraic rewrites (Barrett division, compare-free Mersenne `% (2^k - 1)` reduction, Warren Ch. 9 half-range unsigned division, dead-branch elimination, store-forwarding), and lowers directly to four targets:
 
-## Live Benchmarks: Real `zero-rans` Kernels (`rustc -O3` vs `zero-cc` Direct `ELF64`)
+1. **Standalone Linux `ELF64` `ET_EXEC` Executables:** Strict `W^X` page-aligned `RX`/`RW` `PT_LOAD` segments and non-executable `PT_GNU_STACK`, validated by `verify_elf64_executable` with zero `rustc`, `cc`, or `ld` invocations.
+2. **Relocatable `ELF64` `ET_REL` (`.o`) Object Files:** Zero-relocation native code with typed `extern "C"` Rust FFI shims and verified zero-spill register allocation.
+3. **Standalone `WASM32` (+`SIMD128`) Modules:** Zero-import (or `--wasm-import-memory`) WebAssembly 2.0 binaries validated by `verify_wasm_module`, lowering to horizontal `i32x4`, vertical 2-block `i64x2`, or scalar `i64` loops.
+4. **Optimized Safe Rust (`--emit-opt-rust`):** Bounds-check-free `&[[T; N]]` batch functions for direct `build.rs` Cargo integration with zero `.o` artifacts.
 
-Measured live on **AMD Ryzen 9 3900X** (`rustc 1.91.0 -C opt-level=3`, `512` blocks x `256` iters = `131,072` calls/trial, median of `9` interleaved trials, `std::hint::black_box`). All `6` kernels are extracted straight from unmodified `../zero-rans/src/{residual.rs,rans8.rs}`, verified bit-exact across `4,096` blocks + `1`/`3`/`7`-block scalar tails (including signed Barrett corners `-262144, -289, -29, -1, 0, +1, +29, +289, +262144` and full unsigned `u32` corners `0x8000_0000` / `u32::MAX`) on linked `ET_REL` `.o` and across `512` blocks (`16,384` raw `stdout` bytes + exit code) via direct Linux execution of standalone `100.0%` `ET_EXEC` binaries (zero `rustc`/`cc`/`ld`). `objdump -d -M intel` confirms `0` `idiv`, `0` `div`, `0` stack spills, and packed `ymm` AVX2 vectorization across all `6/6` `ET_REL` and `ET_EXEC` binaries.
+### Source Modules (`src/`, `18,125` LOC across `22` Files, `0` External Crates)
 
-| Kernel (`zero-rans`) | IR Ops (`orig -> opt`) | `idiv` / Spills | `ET_EXEC` Direct Share | `rustc -O3` (`ns/call`) | `zero-cc` `ELF64` (`ns/call`) | Speedup (`rustc / zcc`) | Notes |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `idct8_1d_combine` | `181 -> 17` | `0` / `0` | `100.0%` (`378` insns, `72` `ymm`) | `9.41` | `3.87` | **`2.43x`** | Vertical 4-block `i64x4` AVX2; domain proves `[-70B, 70B]` guard & clamps dead |
-| `dct8_1d_odd` | `101 -> 53` | `0` / `0` | `100.0%` (`589` insns, `168` `ymm`) | `6.51` | `3.04` | **`2.14x`** | Vertical 4-block `i64x4` AVX2; domain proves all clamps dead |
-| `idct8_1d_odd` | `93 -> 71` | `0` / `0` | `100.0%` (`649` insns, `280` `ymm`) | `7.80` | `3.95` | **`1.98x`** | Vertical 4-block `i64x4` AVX2 + signed Barrett `/ 289` + 4x4 transpose |
-| `idct8_1d_even` | `49 -> 37` | `0` / `0` | `100.0%` (`363` insns, `155` `ymm`) | `3.30` | `2.05` | **`1.61x`** | Vertical 4-block `i64x4` AVX2 + signed Barrett `/ 29` + 4x4 transpose |
-| `dct8_1d_even` | `77 -> 31` | `0` / `0` | `100.0%` (`427` insns, `102` `ymm`) | `5.35` | `3.54` | **`1.51x`** | Vertical 4-block `i64x4` AVX2; domain proves all clamps dead |
-| `rans_refill_branchless` | `185 -> 67` | `0` / `0` | `100.0%` (`124` insns, `74` `ymm`) | `3.45` | `2.76` | **`1.25x`** | Horizontal 8-lane `u32x8` AVX2 (`0x80000000`-biased `vpcmpgtd` + `vpblendvb`) |
+- `src/rust_fe.rs` (`2,657` LOC): Precedence-table Pratt parser and SSA lowerer for multi-file Rust crates; supports narrow/wide scalar types (`i8..i64`, `u8..u64`, `usize -> ElemTy::U64`, `u128`/`i128` shift folding), bounded helper inlining, constant `for` unrolling, `/// @domain` annotations, compare-free Mersenne `% (2^k - 1)` reduction, Warren Ch. 9 unsigned division, and branchless `if`/`else -> Op::Select` lowering.
+- `src/catalyze.rs` (`2,450` LOC): Crate-wide deterministic compilation driver (`--catalyze`), per-crate proof-certificate filtering, and zero-blank-cell Markdown/JSON/text reporting (`--format md`).
+- `src/avx512.rs` (`2,199` LOC) & `src/tensor.rs` (`300` LOC): Direct `x86_64` AVX-512 EVEX (`zmm0..zmm31`, opmask `k1`, `{1to16}` broadcast) backend for `f32` DAG kernels and Zen 4 SGEMM with BLIS-style 48 KiB stack-packed `B` tiles and zero spills.
+- `src/isa.rs` (`1,963` LOC) & `src/batch8.rs` (`950` LOC): Physical GPR/`YMM` linear-scan register allocator (`spills == 0`) and direct machine-code emitters for System V AMD64 scalar/AVX2 (`HorizontalI64x4` with 64-bit `Op::Cmp`/`Op::Select` and paired `vpackusdw` narrow pack-store, 4-block `u8x32` `HorizontalI32x8` with `vmovq` tail, `Batch4I64x4`, `Batch8`) and AAPCS64 `AArch64`.
+- `src/ir.rs` (`741` LOC), `src/egraph.rs` (`824` LOC), `src/codegen.rs` (`390` LOC): Typed SSA IR, `i128` Extended-GCD CRT + interval lattice (`Domain::eval_div`, `eval_shl_var`, `eval_shr_var_u`), deterministic `BTreeMap` E-Graph equality saturation, generalized arity-3 Sethi-Ullman register scheduler, and safe Rust emitter.
+- `src/wasm32.rs` (`1,016` LOC) & `src/elf64.rs` (`292` LOC): Standalone binary serializers and structural validators for `WASM32` (+`SIMD128`) and `ELF64` (`ET_EXEC` / `ET_REL`).
+- `src/cpu_spec.rs` (`476` LOC), `src/poll_mealy.rs` (`435` LOC), `src/mir_mono.rs` (`330` LOC), `src/bin/zero-cc.rs` (`1,140` LOC): Microarchitectural profiles (AMD Zen 1-5/EPYC, Intel Skylake..Granite Rapids), finite-state `Future::poll` lowering, monomorphization helpers, and CLI driver including zero-dependency Cargo workspace/lockfile DAG compilation (`--deps`).
 
-Full-crate scan (`./target/release/zero-cc ../zero-rans/src --domain "raw: -262144..=262144, x: -32768..=32767, even: -1000000000..=1000000000, odd: -1000000000..=1000000000, next: 0..=4294967295"`): `18` files, `587` functions, `84` kernels extracted, **`84/84` compiled to `100.0%` direct `ET_EXEC` + `ET_REL` with `0` spills and `0` skipped in `174.47 ms`**, and **`84/84` compiled to standalone `0`-import `WASM32` (+`SIMD128`) in `128.39 ms`**.
+## Benchmarks
 
-## Live Benchmarks: Direct `WASM32` + `SIMD128` (`zero-rans` in Node v22)
+### 1. Live `c410-f3r/wtx-bench` WebSocket Suite: `wtx-zcc` vs Stock `wtx` & 6 Rust Frameworks
 
-Verified live in **Node v22.17.0** (`WebAssembly.validate` + `WebAssembly.instantiate`, `0` imports, `4,096` blocks + `0`/`1`/`3`/`7` tails bit-exact against `Kernel::eval`, `0` WASM `div`/`rem` opcodes across all `6/6` kernels):
+Measured natively on **AMD Ryzen 9 3900X** (`rustc nightly-2026-11-23`, `opt-level = 3`, `lto = 'fat'`, `-C target-cpu=x86-64-v3`, `64` concurrent connections per case). `wtx-zcc` is exact `wtx 0.52.0` linking `zero-cc`'s 32-instruction 2x-unrolled AVX2 `zero_cc_wtx_mask_xor8_u32_batch` kernel into `mask_op` via `build.rs`. In 3-trial interleaved A/B medians, `wtx-zcc` beats stock `wtx` on **`7/8` cases** (`5774.03 ms` vs `5878.45 ms` summed median, **`-104.4 ms` / `1.018x`** end-to-end across TCP loopback + Tokio + UTF-8 + masking) and wins **`3/3` trials** on all three heavy stress cases (`-1.4%` unfragmented `8 GiB`, `-1.8%` fragmented `8 GiB`, and **`-11.3%` / `1.13x`** on `262,144`-frame `8 KiB`):
 
-| Kernel (`zero-rans`) | WASM Mode | `.wasm` Size | Total / `SIMD128` Insns | WASM `div`/`rem` | Node v22 (`ns/call`) |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| `dct8_1d_even` | `VerticalI64x2` | `832 B` | `339` / `46` | `0` | `4.63` |
-| `idct8_1d_combine` | `VerticalI64x2` | `736 B` | `268` / `40` | `0` | `4.74` |
-| `rans_refill_branchless` | `HorizontalI32x4` | `687 B` | `203` / `58` | `0` | `4.75` |
-| `idct8_1d_even` | `VerticalI64x2` | `904 B` | `359` / `48` | `0` | `5.78` |
-| `dct8_1d_odd` | `VerticalI64x2` | `1,182 B` | `515` / `68` | `0` | `6.34` |
-| `idct8_1d_odd` | `VerticalI64x2` | `1,460 B` | `631` / `82` | `0` | `9.77` |
+| Test Case (`64` Connections, `ms` lower is better) | **`wtx-zcc`** (3-trial med) | `wtx` (`0.52.0`, A/B med) | `tokio-websockets` | `ohkami` | `tokio-tungstenite` | `fastwebsockets` | `sockudo-ws` | `yawc` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1 msg x 8 KiB x 1 frame` | **0.48** | 0.55 | 0.64 | 0.61 | 1.78 | 1.95 | 0.75 | 0.89 |
+| `1 msg x 2 MiB x 1 frame` | **51.95** | 53.20 | 58.48 | 64.58 | 57.86 | 119.77 | 70.47 | 77.05 |
+| `1 msg x 8 KiB x 64 frames` | **1.03** | 1.95 | 1.78 | 2.20 | 1.61 | 12.63 | 1.66 | 2.89 |
+| `1 msg x 2 MiB x 64 frames` | 35.50 | **33.56** | 37.78 | 48.70 | 37.73 | 55.31 | 88.14 | 57.81 |
+| `64 msgs x 8 KiB x 1 frame` | 18.52 | 18.75 | 18.28 | 20.83 | 21.70 | 49.83 | **16.70** | 20.41 |
+| `64 msgs x 2 MiB x 1 frame` (`8 GiB`) | **3096.11** | 3141.52 | 3310.41 | 4113.34 | 4030.86 | 3426.58 | 4327.27 | 5670.48 |
+| `64 msgs x 8 KiB x 64 frames` | **114.77** | 129.44 | 121.59 | 177.47 | 121.55 | 255.97 | 153.44 | 119.31 |
+| `64 msgs x 2 MiB x 64 frames` (`8 GiB`) | **2455.67** | 2499.48 | 2461.48 | 3202.02 | 3397.52 | 4544.27 | 5376.19 | 4156.13 |
+| **Sum of 8 Cases (`ms`)** | **5774.03** | 5878.45 | 6010.44 | 7629.75 | 7670.61 | 8466.31 | 10034.62 | 10104.97 |
 
-### Live `zero-rans` `socket_kernels.rs` 8-Lane `ELF64` & `WASM32+SIMD128` Parity
+### 2. Isolated `c410-f3r/wtx` Kernels (`ET_EXEC` AVX2 vs `rustc -O3 -C target-cpu=znver2`)
 
-All `5` pure-integer 8-lane kernels extracted directly from unmodified `../zero-rans/src/socket_kernels.rs` (via built-in `/// @domain` bounds) compile with `0` `div`/`idiv`, `0` stack spills, `100.0%` direct `ET_EXEC` (`512` blocks bit-exact against `Kernel::eval`), `4,096`-block + `1`/`3`/`7`-tail `ET_REL` parity + perturbation knockout, and standalone `0`-import `WASM32+SIMD128` live Node v22 parity (`tests/zero_rans_bench.rs`):
+Measured on **AMD Ryzen 9 3900X** (`16 KiB` L1 working set, `2,048` iterations, 3-trial median, bit-exact parity):
 
-| Kernel (`socket_kernels.rs`) | IR Ops (`orig -> opt`) | `ET_EXEC` Direct (`insns` / `ymm`) | `rustc -O3` / `zero-cc` (`ns/call`) | Speedup | WASM32 Mode & Size (`SIMD128`) | Node v22 (`ns/call`) |
+| `wtx` Kernel | `rustc -O3` (`ns/blk`) | `zero-cc` `ET_EXEC` (`ns/blk`) | Bandwidth (`GB/s`) | Lowering Mode | Speedup (`rustc / zcc`) |
+| :--- | ---: | ---: | ---: | :--- | ---: |
+| `backward_deque_idx` | `9.116` | **`1.558`** | `123.23` | `HorizontalI64x4` (6-op Mersenne `%`) | **`5.85x`** |
+| `byte_cmp_ct` | `0.332` | **`0.145`** | `165.68` | `HorizontalI32x8` (`u8x32`) | **`2.29x`** |
+| `decoded_header_size` | `2.204` | **`1.474`** | `130.22` | `HorizontalI64x4` | **`1.50x`** |
+| `base64_decoded_len_ub` | `2.188` | **`1.510`** | `84.76` | `HorizontalI64x4` (`0` divs) | **`1.45x`** |
+| `Xorshift64::next_value` | `3.036` | **`2.115`** | `60.52` | `HorizontalI64x4` | **`1.44x`** |
+| `day_of_year_bits` | `1.221` | `1.297` | `61.68` | `HorizontalI64x4` (`vpackusdw`) | `0.94x` |
+
+Full Cargo dependency-graph audit (`zero-cc --deps --format md /tmp/wtx_repo/wtx`): `201` crates resolved from `Cargo.lock` with pure-Rust RFC 6234 SHA-256 verification, `76` audited, `26,036` kernels compiled, `0` register spills, `Count_Permille = 993`, in `2.02 s`.
+
+### 3. Real `zero-rans` Kernels: Direct `ELF64` AVX2 & `WASM32` (+`SIMD128`, Node v22)
+
+Measured on **AMD Ryzen 9 3900X** (`rustc 1.91.0 -C opt-level=3`, `512` blocks x `256` iters, median of `9`; full crate `84/84` kernels compiled with `0` spills in `174.47 ms` ELF64 / `128.39 ms` WASM32):
+
+| Kernel (`zero-rans`) | IR Ops (`orig -> opt`) | `idiv` / Spills | `rustc -O3` (`ns/call`) | `zero-cc` `ELF64` (`ns/call`) | Speedup | WASM32 Mode & Size | Node v22 (`ns/call`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- | :---: |
+| `idct8_1d_combine` | `181 -> 17` | `0` / `0` | `9.41` | **`3.87`** | **`2.43x`** | `VerticalI64x2`, `736 B` | `4.74` |
+| `dct8_1d_odd` | `101 -> 53` | `0` / `0` | `6.51` | **`3.04`** | **`2.14x`** | `VerticalI64x2`, `1,182 B` | `6.34` |
+| `idct8_1d_odd` | `93 -> 71` | `0` / `0` | `7.80` | **`3.95`** | **`1.98x`** | `VerticalI64x2`, `1,460 B` | `9.77` |
+| `idct8_1d_even` | `49 -> 37` | `0` / `0` | `3.30` | **`2.05`** | **`1.61x`** | `VerticalI64x2`, `904 B` | `5.78` |
+| `dct8_1d_even` | `77 -> 31` | `0` / `0` | `5.35` | **`3.54`** | **`1.51x`** | `VerticalI64x2`, `832 B` | `4.63` |
+| `rans_refill_branchless` | `185 -> 67` | `0` / `0` | `3.45` | **`2.76`** | **`1.25x`** | `HorizontalI32x4`, `687 B` | `4.75` |
+
+### 4. `socket_kernels.rs` (`8`-Lane `ELF64` & `WASM32`) and `i64x8` AVX2 Kernels
+
+| Kernel (`socket_kernels.rs`) | IR Ops (`orig -> opt`) | `ET_EXEC` (`insns` / `ymm`) | `rustc -O3` / `zero-cc` (`ns/call`) | Speedup | WASM32 Mode & Size | Node v22 (`ns/call`) |
 | :--- | :---: | :---: | :---: | :---: | :--- | :---: |
-| `zcc_grad_socket8` | `657 -> 400` | `100.0%` (`281` / `214`) | `7.39` / `3.92` | **`1.89x`** | `HorizontalI32x4`, `2,238 B` (`214`) | `31.69` |
-| `zcc_sub_mod256_8` | `49 -> 34` | `100.0%` (`66` / `22`) | `0.89` / `0.75` | **`1.19x`** | `HorizontalI32x4`, `368 B` (`22`) | `3.99` |
-| `zcc_add_mod256_8` | `49 -> 34` | `100.0%` (`66` / `22`) | `0.89` / `0.75` | **`1.18x`** | `HorizontalI32x4`, `368 B` (`22`) | `4.36` |
-| `zcc_paeth_pred8` | `369 -> 251` | `100.0%` (`2,617` / `1,060`) | `7.97` / `16.70` | `0.48x` | `VerticalI64x2`, `4,706 B` (`290`) | `29.11` |
-| `zcc_zigzag_u8_8` | `81 -> 42` | `100.0%` (`582` / `195`) | `0.99` / `4.35` | `0.23x` | `VerticalI64x2`, `1,134 B` (`65`) | `8.82` |
+| `zcc_grad_socket8` | `657 -> 400` | `281` / `214` | `7.39` / **`3.92`** | **`1.89x`** | `HorizontalI32x4`, `2,238 B` | `31.69` |
+| `zcc_sub_mod256_8` | `49 -> 34` | `66` / `22` | `0.89` / **`0.75`** | **`1.19x`** | `HorizontalI32x4`, `368 B` | `3.99` |
+| `zcc_add_mod256_8` | `49 -> 34` | `66` / `22` | `0.89` / **`0.75`** | **`1.18x`** | `HorizontalI32x4`, `368 B` | `4.36` |
+| `zcc_paeth_pred8` | `369 -> 251` | `2,617` / `1,060` | `7.97` / `16.70` | `0.48x` | `VerticalI64x2`, `4,706 B` | `29.11` |
+| `zcc_zigzag_u8_8` | `81 -> 42` | `582` / `195` | `0.99` / `4.35` | `0.23x` | `VerticalI64x2`, `1,134 B` | `8.82` |
 
-Horizontal `i32x8` kernels (`zcc_grad_socket8`, `zcc_sub_mod256_8`, `zcc_add_mod256_8`) run `1.18x-1.89x` faster than `rustc -O3`, whereas `zcc_paeth_pred8` and `zcc_zigzag_u8_8` currently lower via the 4-block `VerticalI64x2`/`i64x4` transpose planner (`0` spills, `0` divs, `100%` bit-exact).
+| Kernel (`i64x8`, `32,768` lanes) | `rustc -O3` (SSE2) | `rustc -O3 -C target-cpu=native` (AVX2) | `objdump -d` (`zero-cc` AVX2) |
+| :--- | :---: | :---: | :--- |
+| `modular_hash_lut` | `101,687 -> 41,915 ns` (**`2.43x`**) | `93,737 -> 23,984 ns` (**`3.91x`**) | `81` insns, `56` AVX2 vec, `0` spills, `0` `idiv`, `0` calls |
+| `butterfly_8lane` | `17,836 -> 18,412 ns` (`0.97x`) | `17,269 -> 7,058 ns` (**`2.45x`**) | `34` insns, `11` AVX2 vec, `0` spills, `0` `idiv`, `0` calls |
+| `affine_filter_8lane` | `58,943 -> 32,936 ns` (**`1.79x`**) | `58,860 -> 18,050 ns` (**`3.26x`**) | `305` insns, `266` AVX2 vec, `0` spills, `0` `idiv`, `0` calls |
 
-## Live Benchmarks: `i64x8` AVX2 Kernels (32,768 lanes, AMD Ryzen 9 3900X)
+### 5. Direct `ELF64` AVX-512 `f32` SGEMM (AMD Ryzen 7 PRO 8840U, Zen 4)
 
-All `3` compiled `i64x8` kernels are verified bit-exact against naive slice Rust across all 32,768 lanes before timing and compile with `rustc -D warnings` (0 warnings).
-
-| Kernel (`i64x8`) | `rustc -C opt-level=3` (SSE2) | `rustc -C opt-level=3 -C target-cpu=native` (AVX2) | `objdump -d` (`zero-cc` AVX2) | `objdump -d` (`naive` AVX2) |
-| :--- | :---: | :---: | :--- | :--- |
-| `modular_hash_lut` | `101,687 ns -> 41,915 ns` (**`2.43x`**) | `93,737 ns -> 23,984 ns` (**`3.91x`**) | `81` insns, `56` AVX2 vec, `0` spills, `0` `idiv`, `0` calls | `101` insns, `0` vec, `5` panic calls |
-| `butterfly_8lane` | `17,836 ns -> 18,412 ns` (`0.97x` scalar) | `17,269 ns -> 7,058 ns` (**`2.45x`**) | `34` insns, `11` AVX2 vec, `0` spills, `0` `idiv`, `0` calls | `145` insns, `0` vec, `12` panic calls |
-| `affine_filter_8lane` | `58,943 ns -> 32,936 ns` (**`1.79x`**) | `58,860 ns -> 18,050 ns` (**`3.26x`**) | `305` insns, `266` AVX2 vec, `0` spills, `0` `idiv`, `0` calls | `58` insns, `0` vec, `3` panic calls |
-
-## Live Benchmarks: Direct `ELF64` AVX-512 `f32` SGEMM (AMD Ryzen 7 PRO 8840U, Zen 4)
-
-Measured live on a pinned Zen 4 core (`OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 taskset -c 9`, round-robin interleaved medians of `11` rounds), compiling unmodified Rust SGEMM contraction source directly via `zero-cc --emit-elf` in **`0.56-0.75 ms`** (`0` LLVM, `0` GCC, `0` relocations, `0` stack spills, `100%` parity vs OpenBLAS `rel <= 1.5e-6`):
+Compiled directly from unmodified Rust contraction source in `0.56-0.75 ms` (`0` LLVM, `0` GCC, `0` relocations, `0` spills, `rel <= 1.5e-6` vs OpenBLAS):
 
 | Shape (`MxKxN`) | OpenBLAS (`us`) | `rustc -O3` (`us`) | GCC AVX-512 C (`us`) | `zero-cc` `ELF64` (`us`) | vs OpenBLAS | vs GCC C | vs `rustc -O3` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `6144x64x64` | `651.8` | `12939.9` | `482.0` | `498.6` | **`1.31x`** | `0.97x` | **`25.95x`** |
-| `6144x64x192` | `1633.7` | -- | `1449.6` | `1391.5` | **`1.17x`** | **`1.04x`** | -- |
-| `6144x64x256` | `2076.5` | -- | `1968.5` | `1924.5` | **`1.08x`** | **`1.02x`** | -- |
-| `6144x64x65` | `654.2` | `12112.4` | `514.1` | `502.2` | **`1.30x`** | **`1.02x`** | **`24.12x`** |
-| `65x6144x64` | `714.7` | `29923.6` | `575.8` | `516.5` | **`1.38x`** | **`1.11x`** | **`57.94x`** |
-| `64x6144x64` | `516.5` | `22239.7` | `374.0` | `368.0` | **`1.40x`** | **`1.02x`** | **`60.43x`** |
-| `256x32x256` | `47.9` | `675.2` | `36.4` | `35.6` | **`1.34x`** | **`1.02x`** | **`18.96x`** |
-| `512x512x512` | `2020.7` | -- | `2044.5` | `1974.4` | **`1.02x`** | **`1.04x`** | -- |
-| `1024x1024x1024` | `17227.1` | -- | `19652.7` | `16582.4` | **`1.04x`** | **`1.19x`** | -- |
+| `6144x64x192` | `1633.7` | -- | `1449.6` | **`1391.5`** | **`1.17x`** | **`1.04x`** | -- |
+| `6144x64x256` | `2076.5` | -- | `1968.5` | **`1924.5`** | **`1.08x`** | **`1.02x`** | -- |
+| `6144x64x65` | `654.2` | `12112.4` | `514.1` | **`502.2`** | **`1.30x`** | **`1.02x`** | **`24.12x`** |
+| `65x6144x64` | `714.7` | `29923.6` | `575.8` | **`516.5`** | **`1.38x`** | **`1.11x`** | **`57.94x`** |
+| `64x6144x64` | `516.5` | `22239.7` | `374.0` | **`368.0`** | **`1.40x`** | **`1.02x`** | **`60.43x`** |
+| `256x32x256` | `47.9` | `675.2` | `36.4` | **`35.6`** | **`1.34x`** | **`1.02x`** | **`18.96x`** |
+| `512x512x512` | `2020.7` | -- | `2044.5` | **`1974.4`** | **`1.02x`** | **`1.04x`** | -- |
+| `1024x1024x1024` | `17227.1` | -- | `19652.7` | **`16582.4`** | **`1.04x`** | **`1.19x`** | -- |
 | **Geomean (15 shapes)** | -- | -- | -- | -- | **`1.14x`** | **`1.03x`** | **`32.68x`** |
 
-## Formal Verification & 3-Layer Adversarial UB Fuzz Gate
+## Verification & CLI Reference
 
-Every commit is verified across **`26/26`** release tests in `7` integration suites (`bitops_mul32_parity`, `direct_elf64_backend`, `equiv_and_bench`, `fuzz_ub_and_generalize`, `vmm_pipeline`, `wasm32_backend`, `zero_rans_bench`) plus static formal verification:
-
-- **Formal Proofs (`zero-check`):** `28` functions formally proven across `src/{ir,isa,codegen,elf64,rust_fe}.rs` with `0` errors, `0` warnings, `0` failed, and `gauntlet=11/11` in both `--audit-external --prove-fns` and `--kernel-strict --ntf1 specs/zero_cc.ntf1` modes.
-- **Layer A -- Hostile Parser Fuzz (`tests/fuzz_ub_and_generalize.rs`):** `10,007` hostile inputs (unterminated multi-byte UTF-8 comments, `200`-deep nesting, `160`-deep `if`/`else` chains, overflow literals, `10,000` token streams) -> `0` panics, clean `Err` bounds.
-- **Layer B -- `100,032` Boundary Vectors, `PROT_NONE`, ABI Canary, ASan/UBSan & WASM32:** `100,032` adversarial vectors directly on `mmap` RW->RX machine code; every input/output buffer placed flush against an unmapped `PROT_NONE` guard page for tail lengths `n = 0..=33`; System V AMD64 inline-asm canary verifying `rbx`/`rbp`/`r12..r15` and `rsp % 16 == 0`; emitted `.o` objects linked into a C harness compiled with `clang -O2 -no-pie -fsanitize=undefined,address`; and live Node WASM32 SIMD128 parity.
-- **Layer C -- `2,000` Random DAGs & `10` Counterfactual Knockouts:** `2,000` randomized 32/64-bit DAGs (`Rust == IR == native x86_64`), explicit `assert_ne!` knockouts including AArch64 `CBNZ` trap-word decoding and live Node WASM32 trap execution on `i64::MIN % -1` and `LoadLut` bounds, plus `4` unmodified classical systems domains (`morton4d`, `static_arith`, `cidr_ring`, `hash_checksum`) compiling with `0` spills and `0` ELF64 relocations across IR, native x86_64, and WASM32.
-
-## CLI & Verification Commands
+- **Test & Fuzz Gate (`100/100` PASS across `23` test binaries):** `10,007` hostile parser inputs, `100,032` `PROT_NONE` guard-page + System V ABI canary + ASan/UBSan vectors, `9,522,707` brute-force domain/division checks (`0` violations), `2,000` randomized DAG parity tests, and `ripwire` `0` clones / `0` lint findings.
 
 ```bash
 # Build release CLI (never export RUSTFLAGS)
 env -u RUSTFLAGS cargo build --release --offline
 
-# Scan an entire Rust crate and emit report for every pure numeric kernel
-./target/release/zero-cc ../zero-rans/src \
-  --domain "raw: -262144..=262144, x: -32768..=32767, even: -1000000000..=1000000000, odd: -1000000000..=1000000000, next: 0..=4294967295"
+# Compile a single kernel directly to ET_REL (.o) and standalone Linux ET_EXEC
+./target/release/zero-cc path/to/file.rs \
+  --kernel my_kernel --emit-elf /tmp/my_kernel.o --emit-exec /tmp/my_kernel --bench
 
-# Compile a single kernel directly to ET_REL (.o) and standalone 100% Linux ET_EXEC
-./target/release/zero-cc ../zero-rans/src/residual.rs \
-  --kernel idct8_1d_odd --domain "raw: -262144..=262144" \
-  --emit-elf /tmp/idct8_1d_odd.o --emit-exec /tmp/idct8_1d_odd --bench
+# Crate-wide deterministic compilation report or full Cargo.lock DAG audit in Markdown
+./target/release/zero-cc --catalyze src --format md
+./target/release/zero-cc --deps --format md path/to/crate
 
-# Emit standalone 0-import WASM32 (+SIMD128) modules for a whole crate (dir = per-kernel .wasm; .wasm = multi-kernel bundle)
-./target/release/zero-cc ../zero-rans/src \
-  --domain "raw: -262144..=262144, x: -32768..=32767, even: -1000000000..=1000000000, odd: -1000000000..=1000000000, next: 0..=4294967295" \
-  --emit-wasm /tmp/zero_rans_wasm
+# Emit standalone 0-import WASM32 (+SIMD128) modules
+./target/release/zero-cc path/to/src --emit-wasm /tmp/wasm_out
 
-# Full test suite (26/26: direct ELF64 + Batch8/bitops + VMM pipeline + 100k+ 3-layer UB fuzz + WASM32 in Node v22 + zero-rans & socket_kernels bench)
-env -u RUSTFLAGS cargo test --release --offline -- --nocapture
-
-# Clippy, Ripwire clone/lint audit, and zero-check proof gauntlet (28 proven fns, gauntlet=11/11)
+# Run full release verification suite
+env -u RUSTFLAGS cargo test --release --offline
 env -u RUSTFLAGS cargo clippy --all-targets --offline -- -D warnings
-ripwire --clones src
-ripwire --lint --lint-ignore=naming src
-../zero-check/target/release/zero-check --no-ledger --audit-external --prove-fns src
-../zero-check/target/release/zero-check --no-ledger --kernel-strict --ntf1 specs/zero_cc.ntf1 src
+ripwire --clones src && ripwire --lint --lint-ignore=naming src
 ```
-
-Hygiene invariants:
-- `src/` LOC: `4,979` (`11` files, `max <= 120` chars/line, `0` multi-statement lines, `ripwire --clones src` `groups="0"`, `ripwire --lint --lint-ignore=naming src` `findings="0"`)
-- `Cargo.lock` external dependencies: `0` (`0` `"source ="` lines)
-- `#![forbid(unsafe_code)]`, `0` `.clamp(` / `::clamp(`, `0` `#[allow(` / `#[expect(`, `100%` 7-bit ASCII
 
 ## License
 

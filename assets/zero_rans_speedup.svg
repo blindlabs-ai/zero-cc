@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" width="980" height="560" role="img" aria-label="zero-cc 4,979-LOC Direct ELF64 AVX2 vs rustc -O3 latency on 6 zero-rans kernels">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" width="980" height="560" role="img" aria-label="zero-cc Direct ELF64 AVX2 vs rustc -O3 latency on 6 zero-rans kernels">
   <defs>
     <linearGradient id="gZcc" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#00D48A"/>
@@ -27,7 +27,7 @@
   <rect width="980" height="560" fill="#07090E"/>
   <rect x="16" y="16" width="948" height="528" rx="14" fill="#0F141F" stroke="#1E293B" stroke-width="1.5"/>
 
-  <text x="36" y="44" class="mono title">zero-cc (4,979 LOC) Direct ELF64 AVX2 vs rustc -O3 on zero-rans</text>
+  <text x="36" y="44" class="mono title">zero-cc (0 deps) Direct ELF64 AVX2 vs rustc -O3 on zero-rans</text>
   <text x="36" y="65" class="mono sub">AMD Ryzen 9 3900X | rustc 1.91.0 -C opt-level=3 | 131,072 calls/trial (median of 9) | Lower ns/call is faster</text>
 
   <rect x="36" y="77" width="12" height="12" rx="2" fill="url(#gZcc)"/>
@@ -119,13 +119,13 @@
   <!-- Footer Verification Badges -->
   <line x1="36" y1="486" x2="944" y2="486" stroke="#1E293B" stroke-width="1"/>
   <rect x="36" y="494" width="196" height="22" rx="5" fill="#111827" stroke="#00F5A0"/>
-  <text x="134" y="509" class="mono pill">4,979 LOC | 0 crates</text>
+  <text x="134" y="509" class="mono pill">18,125 LOC | 0 crates</text>
   <rect x="244" y="494" width="242" height="22" rx="5" fill="#111827" stroke="#334155"/>
-  <text x="365" y="509" class="mono pill">25/25 tests | 100k+ UB fuzz</text>
+  <text x="365" y="509" class="mono pill">100/100 tests | 100k+ UB fuzz</text>
   <rect x="498" y="494" width="224" height="22" rx="5" fill="#111827" stroke="#334155"/>
-  <text x="610" y="509" class="mono pill">28 proven fns | 0 spills</text>
+  <text x="610" y="509" class="mono pill">999 permille | 0 spills</text>
   <rect x="734" y="494" width="210" height="22" rx="5" fill="#111827" stroke="#00F5A0"/>
   <text x="839" y="509" class="mono pill">100.0% Direct ET_EXEC</text>
 
-  <text x="36" y="533" class="mono foot">All 6 kernels compile straight from unmodified zero-rans .rs to AVX2 ELF64 (0 idiv, 0 spills, 59/59 crate kernels compiled).</text>
+  <text x="36" y="533" class="mono foot">All 6 kernels compile straight from unmodified zero-rans .rs to AVX2 ELF64 (0 idiv, 0 spills, 84/84 crate kernels compiled).</text>
 </svg>
